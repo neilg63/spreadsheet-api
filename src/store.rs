@@ -472,15 +472,32 @@ pub async fn get_dataset(db: &Database, id: &str) -> ApiResult<DatasetInfo> {
     dataset_info(&row)
 }
 
-pub async fn list_datasets(db: &Database, me: &Me, start: u32, limit: u32) -> ApiResult<(u64, Vec<Value>)> {
+/// The import a collection currently serves, by the collection's id.
+pub async fn current_dataset_of(db: &Database, collection_id: &str) -> ApiResult<Option<String>> {
+    Ok(sqlx::query_scalar("SELECT current_id FROM collections WHERE id = ? AND current_id IS NOT NULL").bind(collection_id).fetch_optional(db).await?)
+}
+
+/// The statuses a dataset can have, as `datasets.status` holds them.
+pub const DATASET_STATUSES: [&str; 6] = ["mapping", "importing", "imported", "superseded", "failed", "expired"];
+
+/// A page of the caller's datasets, newest first unless `oldest_first`, with how many
+/// there are in all. `statuses`, each one of `DATASET_STATUSES`, narrows both; empty for all.
+pub async fn list_datasets(db: &Database, me: &Me, start: u32, limit: u32, statuses: &[&str], oldest_first: bool) -> ApiResult<(u64, Vec<Value>)> {
     let owner = me.id();
-    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM datasets WHERE owner = ?").bind(&owner).fetch_one(db).await?;
-    let rows = sqlx::query(&format!("{DATASET_SQL} WHERE d.owner = ? ORDER BY d.created_at DESC, d.id DESC LIMIT ? OFFSET ?"))
-        .bind(&owner)
-        .bind(limit)
-        .bind(start)
-        .fetch_all(db)
-        .await?;
+    let among = if statuses.is_empty() { String::new() } else { format!(" AND d.status IN ({})", vec!["?"; statuses.len()].join(", ")) };
+    let count_sql = format!("SELECT count(*) FROM datasets d WHERE d.owner = ?{among}");
+    let mut count = sqlx::query_scalar::<_, i64>(&count_sql).bind(&owner);
+    for status in statuses {
+        count = count.bind(*status);
+    }
+    let total = count.fetch_one(db).await?;
+    let order = if oldest_first { "ASC" } else { "DESC" };
+    let page_sql = format!("{DATASET_SQL} WHERE d.owner = ?{among} ORDER BY d.created_at {order}, d.id {order} LIMIT ? OFFSET ?");
+    let mut page = sqlx::query(&page_sql).bind(&owner);
+    for status in statuses {
+        page = page.bind(*status);
+    }
+    let rows = page.bind(limit).bind(start).fetch_all(db).await?;
     let datasets = rows.iter().map(|row| dataset_info(row).map(|d| d.summary())).collect::<ApiResult<Vec<_>>>()?;
     Ok((total as u64, datasets))
 }
@@ -601,23 +618,6 @@ pub async fn finish_import(
         }
     }
     tx.commit().await?;
-    Ok(())
-}
-
-/// Deletes the upload's file once none of its worksheets still need it.
-pub async fn purge_upload_if_done(db: &Database, upload_id: &str) -> ApiResult<()> {
-    let key: Option<String> = sqlx::query_scalar(&format!(
-        "UPDATE uploads SET purged_at = {NOW}
-          WHERE id = ?1 AND purged_at IS NULL
-            AND NOT EXISTS (SELECT 1 FROM datasets WHERE upload_id = ?1 AND status IN ('mapping', 'importing', 'failed'))
-          RETURNING storage_key"
-    ))
-    .bind(upload_id)
-    .fetch_optional(db)
-    .await?;
-    if let Some(key) = key {
-        remove_upload_file(&key);
-    }
     Ok(())
 }
 

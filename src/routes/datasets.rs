@@ -288,15 +288,87 @@ async fn copy_shared(state: &AppState, requested: &str, filename: Option<&str>, 
     Ok(file)
 }
 
+/// What `POST /datasets/upload` takes beside the file.
+#[derive(Debug, Default, Deserialize)]
+pub struct UploadParams {
+    /// Rows to preview: 10 to MAX_PREVIEW_ROWS. Defaults to PREVIEW_ROWS.
+    pub rows: Option<u32>,
+    /// A dataset of the caller's to add this file's rows to: each worksheet is read
+    /// with its settings and becomes a further import of the same collection.
+    pub into: Option<String>,
+    /// A dataset of the caller's whose settings each worksheet starts from, in a
+    /// collection of its own.
+    pub like: Option<String>,
+}
+
+/// The dataset a new upload follows, and whether it joins it or only borrows its settings.
+struct Template {
+    dataset: DatasetInfo,
+    join: bool,
+}
+
+/// How a worksheet read with another dataset's settings compares with that dataset:
+/// the output fields it lacks, those it adds, and those whose type differs. Whole and
+/// decimal numbers count as one type, since a short preview cannot tell them apart.
+fn compatibility(template: &DatasetInfo, doc: &MappingDoc, fields: &[FieldSpec], preview: &SheetPreview) -> Value {
+    let same_type = |a: &str, b: &str| {
+        let number = |t: &str| t == "integer" || t == "number";
+        a == b || (number(a) && number(b)) || a == "null" || b == "null"
+    };
+    // by what the rows hold, not by the fields listed for them, which include any the
+    // settings name whether or not this worksheet has a column for them
+    let found = |path: &str| {
+        preview.rows.iter().any(|row| {
+            let mut at = row;
+            path.split('.').all(|key| match at.get(key) {
+                Some(next) => {
+                    at = next;
+                    true
+                }
+                None => false,
+            })
+        })
+    };
+    let before = template.field_spec();
+    let missing: Vec<&str> = before.iter().map(|f| f.path.as_str()).filter(|path| !found(path)).collect();
+    let added: Vec<&str> = fields.iter().map(|f| f.path.as_str()).filter(|path| found(path) && !before.iter().any(|old| old.path == *path)).collect();
+    let changed: Vec<Value> = fields
+        .iter()
+        .filter(|f| found(&f.path))
+        .filter_map(|f| {
+            let old = before.iter().find(|old| old.path == f.path)?;
+            (!same_type(&old.field_type, &f.field_type)).then(|| json!({ "path": f.path, "was": old.field_type, "now": f.field_type }))
+        })
+        .collect();
+    let key_missing: Vec<&str> = doc.primary_key.iter().map(String::as_str).filter(|key| !found(key)).collect();
+    json!({
+        "with": { "id": template.id, "name": template.collection_name },
+        "compatible": missing.is_empty() && changed.is_empty() && key_missing.is_empty() && preview.errors.is_empty(),
+        "missing": missing,
+        "added": added,
+        "changed": changed,
+        "primary_key": doc.primary_key,
+        "key_missing": key_missing,
+    })
+}
+
 /// POST /datasets/upload. Multipart: `file`, plus optional `source` (JSON source options
 /// applied to every worksheet, e.g. `{"decimal_comma": true}`). In service mode, also a
 /// JSON body `{"url": ...}` or `{"path": ...}` with optional `filename` and `source`.
-/// `?rows=` sets how many rows of each worksheet the response previews.
-pub async fn upload(State(state): State<AppState>, caller: Caller, Query(params): Query<PreviewParams>, request: Request) -> ApiResult<Json<Value>> {
+/// `?rows=` sets how many rows of each worksheet the response previews. `?into=<dataset>`
+/// adds the file to that dataset's collection, and `?like=<dataset>` starts new
+/// collections from its settings; each worksheet then reports its `compatibility`.
+pub async fn upload(State(state): State<AppState>, caller: Caller, Query(params): Query<UploadParams>, request: Request) -> ApiResult<Json<Value>> {
     let rows = preview_rows(params.rows);
     caller.require_own(Action::Upload)?;
     let allowance = store::touch_principal(&state.db, &caller.me).await?;
     let max_bytes = state.max_upload_bytes(&caller);
+    let template = match (&params.into, &params.like) {
+        (Some(_), Some(_)) => return Err(ApiError::BadRequest("send either into or like, not both".into())),
+        (Some(id), None) => Some(Template { dataset: permitted(&state, Some(&caller), id, Action::Import).await?.0, join: true }),
+        (None, Some(id)) => Some(Template { dataset: permitted(&state, Some(&caller), id, Action::Configure).await?.0, join: false }),
+        (None, None) => None,
+    };
     let is_json = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -321,7 +393,7 @@ pub async fn upload(State(state): State<AppState>, caller: Caller, Query(params)
             .map_err(|e| ApiError::BadRequest(format!("send multipart/form-data with a 'file' field: {e}")))?;
         read_multipart(&mut multipart, max_bytes).await?
     };
-    match process_upload(&state, &caller, &file, &source, rows).await {
+    match process_upload(&state, &caller, &file, &source, rows, template.as_ref()).await {
         Ok(mut body) => {
             body["allowance"] = json!(allowance);
             Ok(Json(body))
@@ -368,7 +440,7 @@ async fn read_multipart(multipart: &mut Multipart, max_bytes: usize) -> ApiResul
     }
 }
 
-async fn process_upload(state: &AppState, caller: &Caller, file: &SavedFile, source: &SourceOptions, rows: u32) -> ApiResult<Value> {
+async fn process_upload(state: &AppState, caller: &Caller, file: &SavedFile, source: &SourceOptions, rows: u32, template: Option<&Template>) -> ApiResult<Value> {
     let me = &caller.me;
     let path = config().upload_dir.join(&file.storage_key);
     let sheets = reader::list_sheets(&path).await?;
@@ -391,11 +463,13 @@ async fn process_upload(state: &AppState, caller: &Caller, file: &SavedFile, sou
     let mut datasets = vec![];
     let mut skipped = vec![];
     for (index, sheet) in targets {
-        let name = match sheet {
-            Some(sheet) => format!("{stem} / {sheet}"),
-            None => stem.clone(),
+        let name = match (template, sheet) {
+            // every worksheet is offered as a further import of the one collection
+            (Some(Template { dataset, join: true }), _) => dataset.collection_name.clone(),
+            (_, Some(sheet)) => format!("{stem} / {sheet}"),
+            (_, None) => stem.clone(),
         };
-        match add_sheet(state, caller, file, &path, index, sheet, &name, source, rows).await {
+        match add_sheet(state, caller, file, &path, index, sheet, &name, source, rows, template).await {
             Ok(Some(overview)) => datasets.push(overview),
             Ok(None) => skipped.push(json!({ "sheet": sheet, "sheet_index": index, "reason": "the worksheet is empty" })),
             Err(err) => skipped.push(json!({ "sheet": sheet, "sheet_index": index, "reason": err.to_string() })),
@@ -429,22 +503,37 @@ async fn add_sheet(
     name: &str,
     source: &SourceOptions,
     rows: u32,
+    template: Option<&Template>,
 ) -> ApiResult<Option<Value>> {
     let (db, me) = (&state.db, &caller.me);
+    // settings borrowed for a collection of its own: a name not already taken, so
+    // that an earlier collection's settings are not picked up in their place
+    let borrowed = template.filter(|t| !t.join);
+    let mut name = name.to_string();
+    if borrowed.is_some() {
+        let stem = name.clone();
+        let mut copy = 2;
+        while store::find_collection(db, me, &name).await?.is_some() {
+            name = format!("{stem} ({copy})");
+            copy += 1;
+        }
+    }
+    let name = name.as_str();
     let existing = store::find_collection(db, me, name).await?;
     let reused = match &existing {
         Some(CollectionInfo { schema_id: Some(schema_id), .. }) => store::latest_version(db, schema_id).await?,
         _ => None,
     };
-    let mut doc = match &reused {
-        Some(version) => version.doc(),
-        None => MappingDoc { source: source.clone(), ..Default::default() },
+    let mut doc = match (&reused, borrowed) {
+        (Some(version), _) => version.doc(),
+        (None, Some(template)) => template.dataset.doc(),
+        (None, None) => MappingDoc { source: source.clone(), ..Default::default() },
     };
     let preview = reader::preview(path, index, &doc, rows).await?.map_err(ApiError::InvalidMapping)?;
     if preview.natural_keys.is_empty() || preview.row_count == 0 {
         return Ok(None);
     }
-    if reused.is_none() && !doc.source.no_header {
+    if reused.is_none() && borrowed.is_none() && !doc.source.no_header {
         // pin what was detected, so the mapping screen shows it and later imports don't re-guess
         doc.source.header_row = doc.source.header_row.or(preview.header_row.map(|r| r as u32));
         if preview.data_start > preview.header_row.unwrap_or(0) + 1 {
@@ -469,21 +558,47 @@ async fn add_sheet(
     let mut overview = sheet_overview(&dataset_id, sheet, index, &preview, &doc, &field_spec);
     overview["collection"] = json!({ "id": collection.id, "name": collection.name, "reused_mapping": version.status == VersionStatus::Published });
     overview["schema_version"] = json!({ "id": version.id, "version": version.version, "status": version.status });
+    if let Some(template) = template {
+        overview["compatibility"] = compatibility(&template.dataset, &doc, &field_spec, &preview);
+        overview["compatibility"]["joins"] = json!(template.join);
+    }
     Ok(Some(overview))
 }
 
-/// GET /datasets: the caller's datasets, newest first.
-pub async fn list(State(state): State<AppState>, caller: Caller, Query(params): Query<QueryParams>) -> ApiResult<Json<Value>> {
+/// What `GET /datasets` takes: paging, the order, and which statuses to list.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListParams {
+    pub limit: Option<u32>,
+    pub start: Option<u32>,
+    /// 1-based page, as an alternative to `start`.
+    pub page: Option<u32>,
+    /// `created_at` for oldest first; `-created_at`, the default, for newest first.
+    pub sort: Option<String>,
+    /// One status or several with commas between (`imported,importing`); all when left out.
+    pub status: Option<String>,
+}
+
+/// GET /datasets: the caller's datasets, newest first unless `sort=created_at`.
+pub async fn list(State(state): State<AppState>, caller: Caller, Query(params): Query<ListParams>) -> ApiResult<Json<Value>> {
     // a guest id is a network + browser hash, too weak to show anyone an upload history
     if caller.is_guest() {
         return Err(ApiError::Forbidden("sign in to see your upload history".into()));
     }
     caller.require_own(Action::Read)?;
+    let oldest_first = match params.sort.as_deref().map(str::trim) {
+        None | Some("") | Some("-created_at") | Some("created_at:desc") => false,
+        Some("created_at") | Some("created_at:asc") => true,
+        Some(other) => return Err(ApiError::BadRequest(format!("datasets are sorted by created_at or -created_at, not '{other}'"))),
+    };
+    let statuses: Vec<&str> = params.status.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if let Some(unknown) = statuses.iter().find(|s| !store::DATASET_STATUSES.contains(s)) {
+        return Err(ApiError::BadRequest(format!("'{unknown}' is not a dataset status: use {}", store::DATASET_STATUSES.join(", "))));
+    }
     let me = caller.me;
     store::touch_principal(&state.db, &me).await?;
     let limit = params.limit.unwrap_or(config().default_page_size).clamp(1, config().max_page_size);
     let start = params.start.unwrap_or_else(|| params.page.unwrap_or(1).saturating_sub(1) * limit);
-    let (total, datasets) = store::list_datasets(&state.db, &me, start, limit).await?;
+    let (total, datasets) = store::list_datasets(&state.db, &me, start, limit, &statuses, oldest_first).await?;
     Ok(Json(json!({ "total": total, "start": start, "limit": limit, "datasets": datasets })))
 }
 
@@ -493,6 +608,20 @@ async fn permitted(state: &AppState, caller: Option<&Caller>, id: &str, action: 
     let dataset = store::get_dataset(&state.db, id).await?;
     let constraints = authorise(caller, action, &dataset)?;
     Ok((dataset, constraints))
+}
+
+/// The dataset whose rows an address serves. The id of a dataset serves that import,
+/// as it was, even after a later one has taken its place. The id of a collection
+/// serves whichever import is current, so it is the address to hand out for rows that
+/// will be added to or replaced.
+async fn served(state: &AppState, caller: Option<&Caller>, id: &str, action: Action) -> ApiResult<(DatasetInfo, Constraints)> {
+    match permitted(state, caller, id, action).await {
+        Err(ApiError::NotFound(missing)) => match store::current_dataset_of(&state.db, id).await? {
+            Some(current) => permitted(state, caller, &current, action).await,
+            None => Err(ApiError::NotFound(missing)),
+        },
+        other => other,
+    }
 }
 
 /// A row as stored, or cut down to the fields an access token allows.
@@ -527,7 +656,7 @@ pub async fn show(
     Path(id): Path<String>,
     Query(params): Query<QueryParams>,
 ) -> ApiResult<Response> {
-    let (dataset, constraints) = permitted(&state, caller.as_ref(), &id, Action::Read).await?;
+    let (dataset, constraints) = served(&state, caller.as_ref(), &id, Action::Read).await?;
     let built = query::build(&dataset.id, &params, dataset.field_spec(), config().default_page_size, config().max_page_size, &constraints)?;
     let features = store::plan_features(&state.db, &dataset.owner).await?;
     for (used, feature, what) in [
@@ -578,7 +707,7 @@ pub async fn export(
     Path(id): Path<String>,
     Query(params): Query<ExportParams>,
 ) -> ApiResult<Response> {
-    let (dataset, constraints) = permitted(&state, caller.as_ref(), &id, Action::Export).await?;
+    let (dataset, constraints) = served(&state, caller.as_ref(), &id, Action::Export).await?;
     if !matches!(dataset.status, DatasetStatus::Imported | DatasetStatus::Superseded) {
         return Err(ApiError::Conflict("this dataset has not been imported yet".into()));
     }

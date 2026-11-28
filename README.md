@@ -23,11 +23,47 @@ Formats: `xlsx`, `xlsm`, `xls`, `xlsb`, `ods`, `csv`, `tsv`, and semicolon-separ
 |---|---|---|
 | 1 | `POST /datasets/upload` | The file is validated and stored. Each non-empty worksheet becomes a **dataset**, and the response shows each one's detected header row, its columns and its first rows (30 unless `?rows=` says otherwise). |
 | 2 | `PATCH /datasets/{id}/configure` | Saves a **mapping document** as a schema version and returns a fresh preview. Add `?dry_run=true` to preview only. `GET /datasets/{id}/preview` re-reads the file with the saved mapping. |
-| 3 | `PATCH /datasets/{id}/import` | Imports every row. The source file is deleted once all of its worksheets are imported. |
+| 3 | `PATCH /datasets/{id}/import` | Imports every row. The source file is kept until the plan's source retention runs out (`plans.source_retention_secs`), so the mapping can be changed and the rows imported again until then. |
 | 4 | `GET /datasets/{id}` | Returns the imported rows, with filtering, sorting, full-text search and pagination. |
 
+### Adding to a dataset, and reusing its settings
+
+`POST /datasets/upload?into=<dataset id>` adds a file to a dataset the caller owns. Every
+worksheet is read with that dataset's settings and becomes a further, unpublished import
+of the same collection; nothing changes until one of them is imported.
+`POST /datasets/upload?like=<dataset id>` starts new collections from the dataset's
+settings instead, leaving the dataset itself alone.
+
+Either way each worksheet in the response carries `compatibility`, comparing its output
+fields with the dataset's:
+
+| Key | Meaning |
+|---|---|
+| `compatible` | `false` when anything below but `added` is non-empty, or the settings name a column the worksheet lacks |
+| `missing` | fields the dataset has and this worksheet does not |
+| `added` | fields this worksheet has and the dataset does not |
+| `changed` | fields whose type differs, as `{path, was, now}`; whole and decimal numbers count as one type |
+| `primary_key`, `key_missing` | the key, and any of its fields this worksheet has no value for |
+| `joins` | `true` for `into`, `false` for `like` |
+
+`PATCH /datasets/{id}/import` then takes `{"mode": ...}`:
+
+| Mode | Rows afterwards |
+|---|---|
+| `upsert` | rows already there, updated where the new file has the same primary key, plus the new file's other rows. Needs a `primary_key`, which may name several fields. The default when there is a key and earlier data. |
+| `append` | rows already there, then the new file's rows. Only without a `primary_key`. |
+| `replace` | the new file's rows alone. The default otherwise. |
+
+Each import has its own id, and `GET /datasets/{id}` goes on serving that import as it
+was. For an address that follows the rows as they are added to or replaced, use the
+collection's id in its place (`dataset.collection.id`): `GET /datasets/{collection id}`
+and its export serve whichever import is current.
+
+Key values are copied out of each row into an indexed column as it is imported, so
+matching does not search the stored JSON.
+
 Also available: `GET /datasets/{id}/export?format=json|jsonl` (every row, streamed as a
-download), `PATCH /datasets/{id}/access` (who may read the rows; see Access tokens), `GET /datasets` (the caller's upload history), `GET /auth/me` (account type,
+download), `PATCH /datasets/{id}/access` (who may read the rows; see Access tokens), `GET /datasets` (the caller's datasets, newest first; `?status=imported` or several statuses with commas narrows it, `?sort=created_at` turns it oldest first, and `limit`, `start` or `page` page it), `GET /auth/me` (account type,
 profile, allowance and sign-in links), `GET /mapping/options` (the value lists for the mapping
 and filter widgets), and `GET /` (the service's limits, the active mode, and every route by name with its method, path, path, query and body parameters and who may call it).
 

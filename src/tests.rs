@@ -683,14 +683,170 @@ async fn pattern_rules_nest_columns_that_start_or_end_the_same() {
 
 /// Uploads `csv` as a one-sheet file and returns the app's id for it.
 async fn upload_csv(app: &Router, csv: &str) -> (String, Value) {
+    upload_csv_to(app, "/datasets/upload", csv).await
+}
+
+/// Uploads CSV text to an upload address, which may carry `?into=` or `?like=`.
+async fn upload_csv_to(app: &Router, uri: &str, csv: &str) -> (String, Value) {
     let mut body = b"--XBOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sheet.csv\"\r\n\r\n".to_vec();
     body.extend(csv.as_bytes());
     body.extend(b"\r\n--XBOUNDARY--\r\n");
-    let request = Request::post("/datasets/upload").header("content-type", "multipart/form-data; boundary=XBOUNDARY").body(Body::from(body)).unwrap();
+    let request = Request::post(uri).header("content-type", "multipart/form-data; boundary=XBOUNDARY").body(Body::from(body)).unwrap();
     let (status, uploaded) = call(app, request).await;
     assert_eq!(status, StatusCode::OK, "{uploaded}");
     let sheet = uploaded["datasets"][0].clone();
     (sheet["dataset_id"].as_str().unwrap().to_string(), sheet)
+}
+
+#[tokio::test]
+async fn a_file_uploaded_into_a_dataset_is_checked_against_it_and_appended() {
+    let app = app().await;
+    let (first, _) = upload_csv(&app, "id,name\n1,a\n2,b\n").await;
+    let (status, imported, _) = send(&app, "PATCH", &format!("/datasets/{first}/import"), &[], Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+
+    // the same columns: nothing to warn about, and it joins the first one's collection
+    let (second, sheet) = upload_csv_to(&app, &format!("/datasets/upload?into={first}"), "id,name\n3,c\n4,d\n").await;
+    let fit = &sheet["compatibility"];
+    assert_eq!(fit["compatible"], true, "{fit}");
+    assert_eq!(fit["joins"], true);
+    assert_eq!(fit["with"]["id"], first.as_str());
+    assert_eq!(sheet["collection"]["id"], imported["dataset"]["collection"]["id"]);
+
+    // appended: the rows already there, then the new ones
+    let (status, appended, _) = send(&app, "PATCH", &format!("/datasets/{second}/import"), &[], Some(json!({ "mode": "append" }))).await;
+    assert_eq!(status, StatusCode::OK, "{appended}");
+    assert_eq!(appended["mode"], "append");
+    assert_eq!(appended["rows_retained"], 2);
+    assert_eq!(appended["rows_imported"], 2);
+    assert_eq!(appended["num_rows"], 4);
+    let (_, rows, _) = send(&app, "GET", &format!("/datasets/{second}"), &[], None).await;
+    let names: Vec<&str> = rows["rows"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a", "b", "c", "d"]);
+    // the first import is still there as it was, under its own id
+    let (_, at_first, _) = send(&app, "GET", &format!("/datasets/{first}"), &[], None).await;
+    assert_eq!(at_first["total"], 2);
+    // the collection's id is the address that follows the rows as they are added to
+    let collection = imported["dataset"]["collection"]["id"].as_str().unwrap();
+    let (status, lasting, _) = send(&app, "GET", &format!("/datasets/{collection}"), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{lasting}");
+    assert_eq!(lasting["total"], 4);
+    assert_eq!(lasting["dataset"]["id"], second.as_str());
+
+    // other columns: previewed all the same, with what differs spelt out
+    let (_, other) = upload_csv_to(&app, &format!("/datasets/upload?into={second}"), "id,title,price\nx,c,1.5\n").await;
+    let fit = &other["compatibility"];
+    assert_eq!(fit["compatible"], false, "{fit}");
+    assert_eq!(fit["missing"], json!(["name"]));
+    assert_eq!(fit["added"], json!(["title", "price"]));
+    assert_eq!(fit["changed"], json!([{ "path": "id", "was": "integer", "now": "string" }]));
+
+    assert_eq!(send(&app, "POST", "/datasets/upload?into=nothing-of-mine", &[], None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_compound_primary_key_decides_which_appended_rows_update_and_which_are_new() {
+    let app = app().await;
+    let (first, _) = upload_csv(&app, "sku,region,qty\na,north,1\na,south,2\nb,north,3\n").await;
+    let keyed = json!({ "primary_key": ["sku", "region"] });
+    let (status, configured, _) = send(&app, "PATCH", &format!("/datasets/{first}/configure"), &[], Some(keyed)).await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+    assert_eq!(send(&app, "PATCH", &format!("/datasets/{first}/import"), &[], Some(json!({}))).await.0, StatusCode::OK);
+
+    let (second, sheet) = upload_csv_to(&app, &format!("/datasets/upload?into={first}"), "sku,region,qty\na,south,20\nc,north,4\n").await;
+    assert_eq!(sheet["compatibility"]["primary_key"], json!(["sku", "region"]));
+    assert_eq!(sheet["compatibility"]["key_missing"], json!([]));
+
+    // with a key there is no plain append: a key would be stored twice
+    let refused = send(&app, "PATCH", &format!("/datasets/{second}/import"), &[], Some(json!({ "mode": "append" }))).await;
+    assert_eq!(refused.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", refused.1);
+
+    let (status, merged, _) = send(&app, "PATCH", &format!("/datasets/{second}/import"), &[], Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{merged}");
+    assert_eq!(merged["mode"], "upsert");
+    assert_eq!(merged["rows_retained"], 2);
+    assert_eq!(merged["num_rows"], 4);
+    let (_, rows, _) = send(&app, "GET", &format!("/datasets/{second}?sort=sku,region"), &[], None).await;
+    let seen: Vec<String> = rows["rows"].as_array().unwrap().iter().map(|r| format!("{}/{}={}", r["sku"].as_str().unwrap(), r["region"].as_str().unwrap(), r["qty"])).collect();
+    assert_eq!(seen, ["a/north=1", "a/south=20", "b/north=3", "c/north=4"]);
+
+    // a file without one of the key's columns is flagged before anything is imported
+    let (_, short) = upload_csv_to(&app, &format!("/datasets/upload?into={second}"), "sku,qty\na,9\n").await;
+    assert_eq!(short["compatibility"]["compatible"], false);
+    assert_eq!(short["compatibility"]["key_missing"], json!(["region"]));
+}
+
+#[tokio::test]
+async fn a_new_upload_can_start_from_the_settings_of_another_dataset() {
+    let app = app().await;
+    let (first, _) = upload_csv(&app, "id,product_name_long\n1,a\n").await;
+    let renamed = json!({ "fields": [{ "source": "product_name_long", "path": "name" }] });
+    assert_eq!(send(&app, "PATCH", &format!("/datasets/{first}/configure"), &[], Some(renamed)).await.0, StatusCode::OK);
+    let (_, imported, _) = send(&app, "PATCH", &format!("/datasets/{first}/import"), &[], Some(json!({}))).await;
+
+    let (second, sheet) = upload_csv_to(&app, &format!("/datasets/upload?like={first}"), "id,product_name_long\n7,z\n").await;
+    // its own collection, under a name that is not the first one's
+    assert_ne!(sheet["collection"]["id"], imported["dataset"]["collection"]["id"]);
+    assert_eq!(sheet["compatibility"]["joins"], false);
+    assert_eq!(sheet["compatibility"]["compatible"], true, "{}", sheet["compatibility"]);
+    // the rename came with it
+    assert_eq!(sheet["mapping"]["fields"][0]["path"], "name");
+    assert_eq!(sheet["rows"][0]["name"], "z");
+
+    assert_eq!(send(&app, "PATCH", &format!("/datasets/{second}/import"), &[], Some(json!({}))).await.0, StatusCode::OK);
+    // the first is untouched
+    let (_, rows, _) = send(&app, "GET", &format!("/datasets/{first}"), &[], None).await;
+    assert_eq!(rows["total"], 1);
+    assert_eq!(rows["rows"][0]["name"], "a");
+}
+
+#[tokio::test]
+async fn an_imported_dataset_keeps_its_source_file_and_can_be_mapped_and_imported_again() {
+    let app = app().await;
+    let (id, _) = upload_csv(&app, "id,product_name_long\n1,a\n2,b\n").await;
+    let (status, imported, _) = send(&app, "PATCH", &format!("/datasets/{id}/import"), &[], Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["dataset"]["source_available"], true);
+
+    // the saved settings come back with a preview of the file, for changing them
+    let (status, preview, _) = send(&app, "GET", &format!("/datasets/{id}/preview"), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["preview"]["rows"][0]["product_name_long"], "a");
+
+    let renamed = json!({ "fields": [{ "source": "product_name_long", "path": "name" }] });
+    let (status, configured, _) = send(&app, "PATCH", &format!("/datasets/{id}/configure"), &[], Some(renamed)).await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+    let (status, again, _) = send(&app, "PATCH", &format!("/datasets/{id}/import"), &[], Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    let (_, rows, _) = send(&app, "GET", &format!("/datasets/{id}"), &[], None).await;
+    assert_eq!(rows["rows"][0]["name"], "a");
+}
+
+#[tokio::test]
+async fn the_dataset_list_can_be_narrowed_by_status_and_turned_oldest_first() {
+    let app = app().await;
+    let (first, _) = upload_csv(&app, "id,name\n1,a\n").await;
+    let (second, _) = upload_csv(&app, "ref,title\n1,b\n2,c\n").await;
+    let (status, imported, _) = send(&app, "PATCH", &format!("/datasets/{second}/import"), &[], Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+
+    // newest first, unless asked otherwise
+    let ids = |list: &Value| list["datasets"].as_array().unwrap().iter().map(|d| d["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let (_, newest, _) = send(&app, "GET", "/datasets", &[], None).await;
+    assert_eq!(ids(&newest), [second.as_str(), first.as_str()]);
+    let (_, oldest, _) = send(&app, "GET", "/datasets?sort=created_at", &[], None).await;
+    assert_eq!(ids(&oldest), [first.as_str(), second.as_str()]);
+
+    // only what has been imported, and the total counts the same
+    let (_, done, _) = send(&app, "GET", "/datasets?status=imported", &[], None).await;
+    assert_eq!(done["total"], 1);
+    assert_eq!(ids(&done), [second.as_str()]);
+    assert_eq!(done["datasets"][0]["num_rows"], 2);
+    let (_, either, _) = send(&app, "GET", "/datasets?status=imported,mapping", &[], None).await;
+    assert_eq!(either["total"], 2);
+
+    assert_eq!(send(&app, "GET", "/datasets?status=done", &[], None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "GET", "/datasets?sort=name", &[], None).await.0, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

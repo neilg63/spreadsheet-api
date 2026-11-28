@@ -122,6 +122,7 @@ impl DatasetInfo {
             "num_invalid": self.num_invalid,
             "error": self.error,
             "filename": self.filename,
+            "upload_id": self.upload_id,
             "source_available": self.source_path().is_some(),
             "created_at": self.created_at,
             "imported_at": self.imported_at,

@@ -36,6 +36,19 @@ pub enum ImportMode {
     Replace,
     /// New rows replace current rows with the same primary key; other current rows are kept.
     Upsert,
+    /// The current rows are kept as they are and the new file's rows are added after
+    /// them. For data with no primary key; with one, `upsert` is what adds rows.
+    Append,
+}
+
+impl ImportMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Upsert => "upsert",
+            Self::Append => "append",
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -252,6 +265,9 @@ pub async fn import(db: &Database, dataset: &DatasetInfo, request: ImportRequest
         Some(ImportMode::Upsert) if doc.primary_key.is_empty() => {
             return Err(ApiError::Unprocessable("upsert needs a primary_key in the mapping".into()));
         }
+        Some(ImportMode::Append) if !doc.primary_key.is_empty() => {
+            return Err(ApiError::Unprocessable("the mapping has a primary_key, so rows are added with upsert: append would store a key twice".into()));
+        }
         Some(mode) => mode,
         None if !doc.primary_key.is_empty() && previous.is_some() => ImportMode::Upsert,
         None => ImportMode::Replace,
@@ -266,9 +282,8 @@ pub async fn import(db: &Database, dataset: &DatasetInfo, request: ImportRequest
     match outcome {
         Ok(mut summary) => {
             summary["duration_ms"] = json!(started.elapsed().as_millis() as u64);
-            if let Some(upload_id) = &dataset.upload_id {
-                store::purge_upload_if_done(db, upload_id).await?;
-            }
+            // the source file stays until the plan's retention runs out, so that the
+            // settings can still be changed and the rows imported again
             Ok(summary)
         }
         Err(err) => {
@@ -295,9 +310,15 @@ async fn run_import(
     // worksheet is imported as far as the limit, and the response says it was cut short
     let (rx, reader_task) = reader::stream(opts, max_rows.saturating_add(1));
     let tidies = resolved.tidies();
+    // appended to: the rows already there come first, in the order they had
+    let mut retained = 0;
+    if let (ImportMode::Append, Some(previous)) = (mode, previous) {
+        retained = carry_over(db, &dataset.id, previous, rules, &mut progress, false).await?;
+    }
+    let first_new = progress.next_row;
     let mut truncated = false;
     while let Ok(row) = rx.recv().await {
-        if progress.next_row >= max_rows as i64 {
+        if progress.next_row - first_new >= max_rows as i64 {
             truncated = true;
             break;
         }
@@ -315,11 +336,10 @@ async fn run_import(
     drop(rx);
     reader_task.await.map_err(|e| ApiError::Internal(format!("reader task failed: {e}")))??;
     progress.flush(db, &dataset.id).await?;
-    let imported = progress.inserted;
+    let imported = progress.inserted - retained;
 
-    let mut retained = 0;
     if let (ImportMode::Upsert, Some(previous)) = (mode, previous) {
-        retained = carry_over(db, &dataset.id, previous, rules, &mut progress).await?;
+        retained = carry_over(db, &dataset.id, previous, rules, &mut progress, true).await?;
     }
 
     // types inferred over every valid row replace the 30-row preview guess
@@ -331,7 +351,7 @@ async fn run_import(
     let dataset = store::get_dataset(db, &dataset.id).await?;
     Ok(json!({
         "dataset": dataset.summary(),
-        "mode": if mode == ImportMode::Upsert { "upsert" } else { "replace" },
+        "mode": mode.name(),
         "rows_imported": imported,
         "rows_retained": retained,
         "truncated": truncated,
@@ -356,13 +376,15 @@ fn merge_flags(mut spec: Vec<FieldSpec>, configured: &[FieldSpec]) -> Vec<FieldS
     spec
 }
 
-/// Copies the previous import's rows whose primary key the new file didn't supply.
+/// Copies the previous import's rows: with `by_key`, those whose primary key the new
+/// file didn't supply; without, every one of them.
 async fn carry_over(
     db: &Database,
     dataset_id: &str,
     previous: &str,
     rules: &RowRules,
     progress: &mut Progress,
+    by_key: bool,
 ) -> ApiResult<i64> {
     let mut retained = 0;
     let mut after = 0i64;
@@ -383,12 +405,15 @@ async fn carry_over(
             after = row.try_get("row_num")?;
             let Ok(Value::Object(data)) = serde_json::from_str::<Value>(&row.try_get::<String, _>("data")?) else { continue };
             // keys are recomputed, so a changed primary_key definition still dedupes correctly
-            let Some(pk) = rules.primary_key(&data) else { continue };
-            if progress.seen_keys.contains(&pk) {
-                continue;
+            let pk = rules.primary_key(&data);
+            if by_key {
+                let Some(pk) = &pk else { continue };
+                if progress.seen_keys.contains(pk) {
+                    continue;
+                }
             }
             let errors = rules.errors(&data);
-            progress.push(data, rules, Some(pk), errors);
+            progress.push(data, rules, pk, errors);
             retained += 1;
         }
         progress.flush(db, dataset_id).await?;
