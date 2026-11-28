@@ -807,3 +807,36 @@ async fn a_field_can_be_left_out_of_rows_where_it_is_empty() {
     let second = stored["rows"][1].as_object().unwrap();
     assert!(!second.contains_key("note") && !second.contains_key("qty") && !second.contains_key("size"), "{}", stored["rows"][1]);
 }
+
+#[tokio::test]
+async fn scientific_notation_is_read_in_columns_set_to_a_number() {
+    let app = app().await;
+    let (id, sheet) = upload_csv(&app, "id,code,amount,count\n1,1E5,1.5e3,2.5e2\n2,12E3,6.02E23,1e0\n").await;
+    // left alone, text that only looks like a number stays text
+    assert_eq!(sheet["rows"][0]["amount"], "1.5e3", "{sheet}");
+    let mapping = json!({ "fields": [
+        { "source": "amount", "type": "number" },
+        { "source": "count", "type": "integer" }
+    ] });
+    let (status, body) = patch(&app, &format!("/datasets/{id}/configure"), mapping).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = &body["preview"]["rows"];
+    assert_eq!((rows[0]["code"].as_str(), rows[0]["amount"].as_f64(), rows[0]["count"].as_i64()), (Some("1E5"), Some(1500.0), Some(250)));
+    assert_eq!((rows[1]["amount"].as_f64(), rows[1]["count"].as_i64()), (Some(6.02e23), Some(1)));
+}
+
+#[tokio::test]
+async fn whole_numbers_are_cut_off_or_rounded_to_the_nearest() {
+    let app = app().await;
+    let (id, _) = upload_csv(&app, "id,cut,near,also\n1,1.999,1.999,1.5\n2,-1.5,-1.5,1.499\n").await;
+    let mapping = json!({ "fields": [
+        { "source": "cut", "type": "integer" },
+        { "source": "near", "type": "integer", "format": "d0" },
+        { "source": "also", "type": "number", "precision": 0 }
+    ] });
+    let (status, body) = patch(&app, &format!("/datasets/{id}/configure"), mapping).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = &body["preview"]["rows"];
+    assert_eq!((rows[0]["cut"].as_i64(), rows[0]["near"].as_i64(), rows[0]["also"].as_i64()), (Some(1), Some(2), Some(2)), "{rows}");
+    assert_eq!((rows[1]["cut"].as_i64(), rows[1]["near"].as_i64(), rows[1]["also"].as_i64()), (Some(-1), Some(-2), Some(1)), "{rows}");
+}
