@@ -1793,6 +1793,8 @@ dependencies = [
 [[package]]
 name = "spreadsheet-to-json"
 version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b27d47f553ad1d1dbfde0f91d516580f3fd176eaaf09a9274c9336742b35305e"
 dependencies = [
  "alphanumeric",
  "calamine",
