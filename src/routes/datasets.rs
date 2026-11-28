@@ -20,6 +20,7 @@ use crate::{
     auth::{AccountKind, Action, Caller, Constraints, MaybeCaller, authorise},
     importer::{self, ImportRequest},
     query::{self, QueryParams},
+    remote,
     sheet::{
         mapping::{MappingDoc, SourceOptions, mapping_error},
         reader::{self, SheetPreview},
@@ -212,36 +213,66 @@ pub struct RemoteUpload {
     pub source: SourceOptions,
 }
 
+/// What a link gave back when it is a page to look at, not a file.
+const WEB_PAGE: &str = "the link returned a web page, not a spreadsheet. A Google Sheets, Office 365, Nextcloud or Dropbox link has to be shared publicly, so that anyone with the link can view it";
+
+/// Downloads the spreadsheet a link points at. A share link to a web spreadsheet is
+/// fetched at the service's download address; the file is named by `filename` if given,
+/// else by what the server calls it, else by the address.
 async fn fetch_url(state: &AppState, url: &str, filename: Option<&str>, max_bytes: usize) -> ApiResult<SavedFile> {
-    let parsed = reqwest::Url::parse(url).map_err(|e| ApiError::BadRequest(format!("invalid url: {e}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    let shared = reqwest::Url::parse(url.trim()).map_err(|e| ApiError::BadRequest(format!("invalid url: {e}")))?;
+    if !matches!(shared.scheme(), "http" | "https") {
         return Err(ApiError::BadRequest("only http and https URLs can be fetched".into()));
     }
     let hosts = &state.auth.url_hosts;
-    if !hosts.is_empty() && !parsed.host_str().is_some_and(|h| hosts.iter().any(|a| a.eq_ignore_ascii_case(h))) {
+    if !hosts.is_empty() && !shared.host_str().is_some_and(|h| hosts.iter().any(|a| a.eq_ignore_ascii_case(h))) {
         return Err(ApiError::Forbidden("that host is not in URL_UPLOAD_HOSTS".into()));
     }
-    let name = filename
-        .map(str::to_string)
-        .or_else(|| parsed.path_segments().and_then(|mut s| s.next_back()).map(str::to_string))
-        .filter(|n| !n.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("add a filename: the URL doesn't end in one".into()))?;
+    if !state.auth.url_private && !remote::host_is_public(&shared) {
+        return Err(ApiError::Forbidden("only addresses on the public internet can be fetched".into()));
+    }
+    let address = remote::download_address(&shared);
     let mut response = state
         .fetch
-        .get(parsed)
+        .get(address.clone())
         .send()
         .await
         .map_err(|e| ApiError::BadGateway(format!("could not fetch the file: {e}")))?;
+    if matches!(response.status().as_u16(), 401 | 403) {
+        return Err(ApiError::Unprocessable(format!("fetching the file was refused ({}). It has to be shared publicly, so that anyone with the link can view it", response.status())));
+    }
     if !response.status().is_success() {
         return Err(ApiError::BadGateway(format!("fetching the file returned {}", response.status())));
     }
     if response.content_length().is_some_and(|len| len > max_bytes as u64) {
         return Err(ApiError::Unprocessable(format!("the file exceeds the {max_bytes} byte upload limit")));
     }
-    let content_type = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let header = |name: reqwest::header::HeaderName| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let content_type = header(reqwest::header::CONTENT_TYPE);
+    if remote::is_web_page(content_type.as_deref(), b"") {
+        return Err(ApiError::Unprocessable(WEB_PAGE.into()));
+    }
+    // a name that says what the file is: the first of these with a format this API reads
+    let last_segment = |url: &reqwest::Url| url.path_segments().and_then(|mut s| s.next_back()).map(str::to_string).filter(|n| !n.is_empty());
+    let by_type = content_type.as_deref().and_then(remote::extension_of).map(|ext| format!("download.{ext}"));
+    let name = [
+        filename.map(str::to_string),
+        header(reqwest::header::CONTENT_DISPOSITION).as_deref().and_then(remote::disposition_filename),
+        last_segment(response.url()),
+        last_segment(&shared),
+        by_type,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|name| reader::storage_extension(name).is_some())
+    .ok_or_else(|| ApiError::Unprocessable(format!("the link does not say what kind of file it is. {UNSUPPORTED}")))?;
     let mut incoming = Incoming::create(&name, content_type, "url", max_bytes).await?;
     let result: ApiResult<()> = async {
+        let mut first = true;
         while let Some(chunk) = response.chunk().await.map_err(|e| ApiError::BadGateway(format!("download interrupted: {e}")))? {
+            if std::mem::take(&mut first) && remote::is_web_page(None, &chunk) {
+                return Err(ApiError::Unprocessable(WEB_PAGE.into()));
+            }
             incoming.write(&chunk).await?;
         }
         Ok(())
@@ -353,8 +384,10 @@ fn compatibility(template: &DatasetInfo, doc: &MappingDoc, fields: &[FieldSpec],
 }
 
 /// POST /datasets/upload. Multipart: `file`, plus optional `source` (JSON source options
-/// applied to every worksheet, e.g. `{"decimal_comma": true}`). In service mode, also a
-/// JSON body `{"url": ...}` or `{"path": ...}` with optional `filename` and `source`.
+/// applied to every worksheet, e.g. `{"decimal_comma": true}`). Or, for anyone but a guest,
+/// a JSON body `{"url": ...}` with optional `filename` and `source`: the file is
+/// downloaded, a share link to a web spreadsheet at its download address. In service
+/// mode `{"path": ...}` takes a file from the shared directory.
 /// `?rows=` sets how many rows of each worksheet the response previews. `?into=<dataset>`
 /// adds the file to that dataset's collection, and `?like=<dataset>` starts new
 /// collections from its settings; each worksheet then reports its `compatibility`.
@@ -375,14 +408,18 @@ pub async fn upload(State(state): State<AppState>, caller: Caller, Query(params)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("application/json"));
     let (file, source) = if is_json {
-        if caller.kind != AccountKind::Service {
-            return Err(ApiError::Forbidden("URL and path uploads are only available in service mode; send multipart".into()));
+        // a guest is a network address and a browser: too little to send this server fetching
+        if caller.kind == AccountKind::Guest {
+            return Err(ApiError::Forbidden("sign in to load a file from a URL; without an account, upload the file itself".into()));
         }
         let Json(body) = Json::<RemoteUpload>::from_request(request, &state)
             .await
             .map_err(|e| ApiError::BadRequest(format!("invalid upload request: {e}")))?;
         let file = match (&body.url, &body.path) {
             (Some(url), None) => fetch_url(&state, url, body.filename.as_deref(), max_bytes).await?,
+            (None, Some(_)) if caller.kind != AccountKind::Service => {
+                return Err(ApiError::Forbidden("path uploads are only available in service mode".into()));
+            }
             (None, Some(path)) => copy_shared(&state, path, body.filename.as_deref(), max_bytes).await?,
             _ => return Err(ApiError::BadRequest("send either url or path".into())),
         };

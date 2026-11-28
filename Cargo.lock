@@ -1786,12 +1786,13 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "spreadsheet-to-json"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "alphanumeric",
  "calamine",

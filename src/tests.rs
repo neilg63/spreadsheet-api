@@ -33,6 +33,7 @@ async fn database() -> db::Database {
 fn service_settings() -> AuthSettings {
     let mut auth = AuthSettings::from_env();
     auth.mode = AuthMode::Service;
+    auth.url_private = true;
     auth.default_ref = Some("local".into());
     auth.service_token = None;
     auth
@@ -42,6 +43,7 @@ fn service_settings() -> AuthSettings {
 fn demo_settings() -> AuthSettings {
     let mut auth = AuthSettings::from_env();
     auth.mode = AuthMode::Demo;
+    auth.url_private = false;
     auth.client_ip_header = Some(axum::http::HeaderName::from_static("x-real-ip"));
     auth.guest_salt = "test-salt".into();
     auth.cookie_secure = false;
@@ -262,6 +264,53 @@ async fn serve(router: Router) -> String {
 }
 
 #[tokio::test]
+async fn a_file_loaded_from_a_url_is_named_by_the_server_and_a_web_page_is_refused() {
+    use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+    use axum::routing::get as rget;
+    let files = serve(
+        Router::new()
+            // as a web spreadsheet's export answers: no name in the address, one in the headers
+            .route(
+                "/export",
+                rget(|| async { ([(CONTENT_TYPE, "text/csv"), (CONTENT_DISPOSITION, "attachment; filename=\"Members 2026.csv\"")], "email,name\na@example.org,A\n") }),
+            )
+            // no name anywhere, but a type that says what it is
+            .route("/typed", rget(|| async { ([(CONTENT_TYPE, "text/csv; charset=utf-8")], "id\n1\n") }))
+            // what a sheet that is not shared gives: a page to sign in on
+            .route("/private", rget(|| async { ([(CONTENT_TYPE, "text/html; charset=utf-8")], "<!DOCTYPE html><html><body>Sign in</body></html>") }))
+            .route("/disguised.csv", rget(|| async { "<!doctype html><html><body>Sign in</body></html>" }))
+            .route("/unknown", rget(|| async { "id\n1\n" })),
+    )
+    .await;
+    let app = app().await;
+
+    let (status, named, _) = send(&app, "POST", "/datasets/upload", &[], Some(json!({ "url": format!("{files}/export?format=csv") }))).await;
+    assert_eq!(status, StatusCode::OK, "{named}");
+    assert_eq!(named["upload"]["filename"], "Members 2026.csv");
+    assert_eq!(named["upload"]["source_kind"], "url");
+    assert_eq!(named["datasets"][0]["rows"][0]["email"], "a@example.org");
+
+    let (status, typed, _) = send(&app, "POST", "/datasets/upload", &[], Some(json!({ "url": format!("{files}/typed") }))).await;
+    assert_eq!(status, StatusCode::OK, "{typed}");
+    assert_eq!(typed["upload"]["filename"], "download.csv");
+
+    for page in ["private", "disguised.csv"] {
+        let (status, refused, _) = send(&app, "POST", "/datasets/upload", &[], Some(json!({ "url": format!("{files}/{page}") }))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(refused["message"].as_str().unwrap().contains("shared publicly"), "{refused}");
+    }
+    let (status, unknown, _) = send(&app, "POST", "/datasets/upload", &[], Some(json!({ "url": format!("{files}/unknown") }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{unknown}");
+
+    // with private addresses off, as in demo mode, the same server is out of reach
+    let mut public_only = service_settings();
+    public_only.url_private = false;
+    let app = app_with(public_only).await;
+    let (status, refused, _) = send(&app, "POST", "/datasets/upload", &[], Some(json!({ "url": format!("{files}/export") }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+}
+
+#[tokio::test]
 async fn service_mode_scopes_tenants_and_accepts_url_and_path_uploads() {
     let shared = std::env::temp_dir().join(format!("sheet-api-shared-{}", std::process::id()));
     std::fs::create_dir_all(shared.join("inbox")).unwrap();
@@ -451,6 +500,15 @@ async fn demo_login_with_a_provider_keeps_the_guest_uploads() {
     let (_, me, _) = send(&app, "GET", "/auth/me", &signed_in, None).await;
     assert_eq!((me["account"].as_str(), me["user_ref"].as_str()), (Some("registered"), Some("github/42")));
     assert_eq!((me["profile"]["email"].as_str(), me["allowance"]["plan"].as_str()), (Some("octo@example.com"), Some("Registered")));
+
+    // signed in, a file may be loaded from a URL, though never from this machine or a private network
+    let (status, inward, _) = send(&app, "POST", "/datasets/upload", &signed_in, Some(json!({ "url": "http://127.0.0.1:9/a.csv" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{inward}");
+    assert!(inward["message"].as_str().unwrap().contains("public internet"), "{inward}");
+    let (status, inward, _) = send(&app, "POST", "/datasets/upload", &signed_in, Some(json!({ "url": "http://localhost/a.csv" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{inward}");
+    let (status, _, _) = send(&app, "POST", "/datasets/upload", &signed_in, Some(json!({ "path": "inbox/a.csv" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "paths are for service mode");
 
     // the guest's upload came along, and can now be customised
     let (_, history, _) = send(&app, "GET", "/datasets", &signed_in, None).await;

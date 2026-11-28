@@ -26,6 +26,37 @@ Formats: `xlsx`, `xlsm`, `xls`, `xlsb`, `ods`, `csv`, `tsv`, and semicolon-separ
 | 3 | `PATCH /datasets/{id}/import` | Imports every row. The source file is kept until the plan's source retention runs out (`plans.source_retention_secs`), so the mapping can be changed and the rows imported again until then. |
 | 4 | `GET /datasets/{id}` | Returns the imported rows, with filtering, sorting, full-text search and pagination. |
 
+### Loading a file from a URL
+
+`POST /datasets/upload` with a JSON body `{"url": "https://…"}` downloads the file in
+place of a multipart upload. It is open to every caller but a guest, and takes the same
+`?rows=`, `?into=` and `?like=` as an upload. Optional `filename` names the file and
+`source` gives its source options.
+
+A share link to a web spreadsheet is fetched at the service's own download address:
+
+| Link | Fetched as |
+|---|---|
+| Google Sheets, `…/spreadsheets/d/{id}/edit…` | `…/spreadsheets/d/{id}/export?format=xlsx` |
+| a personal OneDrive share, `1drv.ms/x/c/{account}/{token}` | the file on the account's content host |
+| SharePoint, and other OneDrive links | the link with `download=1` |
+| Dropbox | the link with `dl=1` |
+| Nextcloud and ownCloud, `…/s/{token}` | `…/s/{token}/download` |
+| anything else | as it is |
+
+The file has to be public: shared so that anyone with the link can view it. A link that
+answers with a web page (a sign-in page, usually) is refused with `422` and a message
+saying so. The file is named by `filename`, else by the server's `Content-Disposition`,
+else by the address, else by its content type.
+
+Which hosts may be fetched:
+
+- `URL_UPLOAD_HOSTS`, when set, lists the only hosts allowed, for the link and for any redirect.
+- `URL_UPLOAD_PRIVATE` says whether this machine and private networks may be reached. It
+  defaults to `true` in service mode, where the application in front chooses the
+  addresses, and `false` in demo mode, where names are looked up through a resolver
+  that only hands back public addresses.
+
 ### Adding to a dataset, and reusing its settings
 
 `POST /datasets/upload?into=<dataset id>` adds a file to a dataset the caller owns. Every

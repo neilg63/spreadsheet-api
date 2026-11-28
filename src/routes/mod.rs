@@ -28,7 +28,8 @@ pub struct AppState {
     pub auth: Arc<AuthSettings>,
     /// For OAuth token exchanges and profile reads (no redirects, as OAuth requires).
     pub http: reqwest::Client,
-    /// For `{"url": ...}` uploads: redirects only to allowed hosts.
+    /// For `{"url": ...}` uploads: redirects only to allowed hosts, and, unless
+    /// `url_private` is set, to public addresses alone.
     pub fetch: reqwest::Client,
     pub limiter: Arc<RateLimiter>,
 }
@@ -41,15 +42,20 @@ impl AppState {
             .build()
             .expect("HTTP client");
         let hosts = auth.url_hosts.clone();
-        let fetch = reqwest::Client::builder()
+        let private = auth.url_private;
+        let mut fetch = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                 let allowed = hosts.is_empty()
                     || attempt.url().host_str().is_some_and(|h| hosts.iter().any(|a| a.eq_ignore_ascii_case(h)));
-                if attempt.previous().len() >= 5 || !allowed { attempt.stop() } else { attempt.follow() }
+                let reachable = private || crate::remote::host_is_public(attempt.url());
+                if attempt.previous().len() >= 5 || !allowed || !reachable { attempt.stop() } else { attempt.follow() }
             }))
-            .timeout(std::time::Duration::from_secs(120))
-            .build()
-            .expect("HTTP client");
+            .timeout(std::time::Duration::from_secs(120));
+        if !private {
+            // names are looked up through a resolver that hands back public addresses only
+            fetch = fetch.dns_resolver(Arc::new(crate::remote::PublicOnly));
+        }
+        let fetch = fetch.build().expect("HTTP client");
         let limiter = Arc::new(RateLimiter::new(auth.rate_limit_per_minute));
         AppState { db, auth: Arc::new(auth), http, fetch, limiter }
     }

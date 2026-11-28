@@ -5,6 +5,7 @@ mod error;
 mod importer;
 mod models;
 mod query;
+mod remote;
 mod routes;
 mod sheet;
 mod store;

@@ -46,6 +46,10 @@ pub struct AuthSettings {
     pub shared_dir: Option<PathBuf>,
     /// Hosts `{"url": ...}` uploads may download from; empty = any host.
     pub url_hosts: Vec<String>,
+    /// Whether a URL upload may reach this machine and private networks. On in service
+    /// mode, where the application in front chooses the addresses; off in demo mode,
+    /// where anyone signed in does. `URL_UPLOAD_PRIVATE` overrides either.
+    pub url_private: bool,
 
     // --- demo mode
     /// This service's public base URL, for OAuth redirect URIs, e.g. https://sheets.example.com/api
@@ -137,6 +141,7 @@ impl AuthSettings {
             service_token: var("SERVICE_TOKEN"),
             shared_dir: var("SHARED_UPLOAD_DIR").map(PathBuf::from),
             url_hosts: list("URL_UPLOAD_HOSTS").into_iter().map(|h| h.to_lowercase()).collect(),
+            url_private: var("URL_UPLOAD_PRIVATE").map(|v| v == "true").unwrap_or(mode == AuthMode::Service),
             cookie_secure: var("COOKIE_SECURE").map(|v| v == "true").unwrap_or(public_url.starts_with("https://")),
             public_url: public_url.trim_end_matches('/').to_string(),
             frontend_url: var("FRONTEND_URL").map(|u| u.trim_end_matches('/').to_string()),
