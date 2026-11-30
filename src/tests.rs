@@ -746,7 +746,12 @@ async fn upload_csv(app: &Router, csv: &str) -> (String, Value) {
 
 /// Uploads CSV text to an upload address, which may carry `?into=` or `?like=`.
 async fn upload_csv_to(app: &Router, uri: &str, csv: &str) -> (String, Value) {
-    let mut body = b"--XBOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sheet.csv\"\r\n\r\n".to_vec();
+    upload_csv_named(app, uri, "sheet.csv", csv).await
+}
+
+/// The same under a file name of the caller's choosing, which names the collection.
+async fn upload_csv_named(app: &Router, uri: &str, filename: &str, csv: &str) -> (String, Value) {
+    let mut body = format!("--XBOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n").into_bytes();
     body.extend(csv.as_bytes());
     body.extend(b"\r\n--XBOUNDARY--\r\n");
     let request = Request::post(uri).header("content-type", "multipart/form-data; boundary=XBOUNDARY").body(Body::from(body)).unwrap();
@@ -847,6 +852,98 @@ async fn deleting_a_dataset_removes_its_rows_and_falls_back_to_the_import_before
     let (again, sheet) = upload_csv(&app, "id,name\n1,a\n").await;
     assert_eq!(sheet["collection"]["name"], imported["dataset"]["collection"]["name"]);
     assert_eq!(send(&app, "DELETE", &format!("/datasets/{again}"), &[], None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_schema_can_be_named_listed_and_used_for_other_files_with_the_same_columns() {
+    let app = app().await;
+    let (first, sheet) = upload_csv(&app, "Product Code,Unit Price\nA1,9.5\nB2,4\n").await;
+    let schema = sheet["schema"]["id"].as_str().unwrap().to_string();
+    assert_eq!(sheet["schema"]["custom"], false, "named after its collection until someone names it");
+    let mapping = json!({ "source": { "header_row": 1 }, "fields": [{ "source": "product_code", "path": "sku" }, { "source": "unit_price", "path": "price", "type": "number" }], "primary_key": ["sku"] });
+    let (status, configured, _) = send(&app, "PATCH", &format!("/datasets/{first}/configure"), &[], Some(mapping)).await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+    assert_eq!(send(&app, "PATCH", &format!("/datasets/{first}/import"), &[], Some(json!({}))).await.0, StatusCode::OK);
+
+    // a name and a description of its own
+    let named = json!({ "name": "Price list", "description": "One row per product, keyed by SKU" });
+    let (status, updated, _) = send(&app, "PATCH", &format!("/schemas/{schema}"), &[], Some(named)).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["schema"]["name"], "Price list");
+    assert_eq!(updated["schema"]["custom"], true);
+    assert_eq!(send(&app, "PATCH", &format!("/schemas/{schema}"), &[], Some(json!({ "name": "  " }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, "PATCH", &format!("/schemas/{schema}"), &[("x-user-ref", "someone-else")], Some(json!({ "name": "Mine" }))).await.0, StatusCode::NOT_FOUND);
+
+    // listed with its fields, key and what uses it; the dataset names it too
+    let listed = get(&app, "/schemas").await;
+    assert_eq!(listed["total"], 1, "{listed}");
+    let entry = &listed["schemas"][0];
+    assert_eq!(entry["name"], "Price list");
+    assert_eq!(entry["description"], "One row per product, keyed by SKU");
+    assert_eq!(entry["primary_key"], json!(["sku"]));
+    assert_eq!(entry["datasets"], 1);
+    assert_eq!(entry["version"]["status"], "published");
+    let paths: Vec<&str> = entry["fields"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["sku", "price"]);
+    assert_eq!(get(&app, "/datasets").await["datasets"][0]["schema"]["name"], "Price list");
+    assert_eq!(get(&app, "/schemas").await["schemas"].as_array().unwrap().len(), 1);
+
+    // another file with the same columns: read with the schema, in a collection of its own
+    let (second, sheet) = upload_csv_to(&app, "/datasets/upload?schema=Price%20list", "Product Code,Unit Price\nC3,1.25\n").await;
+    assert_eq!(sheet["schema"]["id"], schema.as_str());
+    assert_eq!(sheet["compatibility"]["compatible"], true, "{}", sheet["compatibility"]);
+    assert_eq!(sheet["compatibility"]["with"], json!({ "kind": "schema", "id": schema, "name": "Price list" }));
+    assert_eq!(sheet["compatibility"]["joins"], false);
+    assert_ne!(sheet["collection"]["id"], configured["dataset"]["collection"]["id"]);
+    assert_eq!(sheet["rows"][0], json!({ "sku": "C3", "price": 1.25 }));
+    // saved as it stands, the way the web app does before every import: no new version
+    let (status, saved, _) = send(&app, "PATCH", &format!("/datasets/{second}/configure"), &[], Some(sheet["mapping"].clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(send(&app, "PATCH", &format!("/datasets/{second}/import"), &[], Some(json!({}))).await.0, StatusCode::OK);
+    let entry = get(&app, "/schemas").await["schemas"][0].clone();
+    assert_eq!(entry["datasets"], 2);
+    assert_eq!(entry["collections"].as_array().unwrap().len(), 2);
+    assert_eq!(entry["versions"], 1, "nothing was changed, so no new version: {entry}");
+
+    // a file without one of its columns is previewed all the same, with what is missing
+    let (third, sheet) = upload_csv_to(&app, &format!("/datasets/upload?schema={schema}"), "Product Code,Colour\nD4,red\n").await;
+    assert_eq!(sheet["compatibility"]["compatible"], false);
+    assert_eq!(sheet["compatibility"]["missing"], json!(["price"]), "{sheet}");
+    assert_eq!(send(&app, "POST", "/datasets/upload?schema=nothing-of-mine", &[], None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, "POST", &format!("/datasets/upload?schema={schema}&like={first}"), &[], None).await.0, StatusCode::BAD_REQUEST);
+
+    // a file uploaded on its own account is put under the schema afterwards: read with
+    // its settings, and the schema made for it at upload is gone
+    let (late, plain) = upload_csv_named(&app, "/datasets/upload", "march.csv", "Product Code,Unit Price\nF6,3.5\n").await;
+    assert_ne!(plain["schema"]["id"], schema.as_str());
+    assert_eq!(get(&app, "/schemas").await["total"], 2);
+    let (status, applied, _) = send(&app, "PATCH", &format!("/datasets/{late}/schema"), &[], Some(json!({ "schema": "Price list" }))).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["dataset"]["schema"]["id"], schema.as_str());
+    assert_eq!(applied["preview"]["schema"]["name"], "Price list");
+    assert_eq!(applied["preview"]["compatibility"]["compatible"], true, "{}", applied["preview"]["compatibility"]);
+    assert_eq!(applied["preview"]["rows"][0], json!({ "sku": "F6", "price": 3.5 }));
+    assert_eq!(applied["preview"]["mapping"]["primary_key"], json!(["sku"]));
+    assert_eq!(get(&app, "/schemas").await["total"], 1, "the schema it started with is not left behind");
+    assert_eq!(get(&app, "/schemas").await["schemas"][0]["columns"], json!(["product_code", "unit_price"]));
+    assert_eq!(send(&app, "PATCH", &format!("/datasets/{late}/schema"), &[], Some(json!({ "schema": "no such" }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, "PATCH", &format!("/datasets/{late}/import"), &[], Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, "DELETE", &format!("/datasets/{late}"), &[], None).await.0, StatusCode::OK);
+
+    // in use, it cannot be deleted; named, it outlives its datasets and is then free to go
+    assert_eq!(send(&app, "DELETE", &format!("/schemas/{schema}"), &[], None).await.0, StatusCode::CONFLICT);
+    for id in [&first, &second, &third] {
+        assert_eq!(send(&app, "DELETE", &format!("/datasets/{id}"), &[], None).await.0, StatusCode::OK);
+    }
+    let kept = get(&app, "/schemas").await;
+    assert_eq!(kept["total"], 1, "{kept}");
+    assert_eq!(kept["schemas"][0]["datasets"], 0);
+    let (fourth, sheet) = upload_csv_to(&app, &format!("/datasets/upload?schema={schema}"), "Product Code,Unit Price\nE5,2\n").await;
+    assert_eq!(sheet["rows"][0]["sku"], "E5");
+    assert_eq!(sheet["rows"][0]["price"].as_f64(), Some(2.0));
+    assert_eq!(send(&app, "DELETE", &format!("/datasets/{fourth}"), &[], None).await.0, StatusCode::OK);
+    assert_eq!(send(&app, "DELETE", &format!("/schemas/{schema}"), &[], None).await.0, StatusCode::OK);
+    assert_eq!(get(&app, "/schemas").await["total"], 0);
 }
 
 #[tokio::test]
@@ -1001,8 +1098,8 @@ async fn home_lists_every_route_with_its_method_and_parameters() {
     let listed: Vec<(&str, &str)> = routes.values().map(|r| (r["method"].as_str().unwrap(), r["path"].as_str().unwrap())).collect();
     for expected in [
         ("GET", "/"), ("POST", "/datasets/upload"), ("GET", "/datasets"), ("GET", "/datasets/{id}"), ("GET", "/datasets/{id}/export"),
-        ("GET", "/datasets/{id}/preview"), ("PATCH", "/datasets/{id}/configure"), ("PATCH", "/datasets/{id}/import"),
-        ("PATCH", "/datasets/{id}/access"), ("DELETE", "/datasets/{id}"), ("GET", "/auth/me"), ("GET", "/mapping/options"),
+        ("GET", "/datasets/{id}/preview"), ("PATCH", "/datasets/{id}/configure"), ("PATCH", "/datasets/{id}/import"), ("PATCH", "/datasets/{id}/schema"),
+        ("PATCH", "/datasets/{id}/access"), ("DELETE", "/datasets/{id}"), ("GET", "/schemas"), ("PATCH", "/schemas/{id}"), ("DELETE", "/schemas/{id}"), ("GET", "/auth/me"), ("GET", "/mapping/options"),
     ] {
         assert!(listed.contains(&expected), "{expected:?} is not listed");
     }

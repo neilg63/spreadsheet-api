@@ -74,6 +74,10 @@ pub struct DatasetInfo {
     pub definition: Value,
     pub field_spec: Option<Vec<FieldSpec>>,
     pub schema_id: String,
+    pub schema_name: String,
+    pub schema_description: Option<String>,
+    /// False while the schema still has the name it was given from its collection.
+    pub schema_custom: bool,
 }
 
 impl DatasetInfo {
@@ -116,6 +120,7 @@ impl DatasetInfo {
             "collection": { "id": self.collection_id, "name": self.collection_name, "current": self.current_id },
             "visibility": self.visibility,
             "series": self.series,
+            "schema": { "id": self.schema_id, "name": self.schema_name, "description": self.schema_description, "custom": self.schema_custom },
             "schema_version": { "id": self.version_id, "version": self.version, "status": self.version_status },
             "primary_key": self.primary_key.clone().unwrap_or_default(),
             "num_rows": self.num_rows,

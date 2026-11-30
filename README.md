@@ -57,6 +57,29 @@ Which hosts may be fetched:
   addresses, and `false` in demo mode, where names are looked up through a resolver
   that only hands back public addresses.
 
+### Schemas: naming them and using them again
+
+Every collection has a schema: what a row looks like and how a worksheet is read into it,
+kept as numbered versions. A schema starts out named after its collection.
+
+- `GET /schemas` lists the caller's schemas, the most recently changed first: name,
+  description, current version, fields, primary key, and the collections and number of
+  datasets that use each.
+- `PATCH /schemas/{id}` with `{"name": "...", "description": "..."}` gives one a name and
+  description of its own (plans with `custom_schema`). A named schema is kept when its last
+  dataset is deleted.
+- `POST /datasets/upload?schema=<schema id or name>` reads each worksheet of a new file
+  with the schema's current version, in a collection of its own that comes under the same
+  schema. Changing the settings afterwards makes the schema's next version; earlier datasets
+  stay on theirs. Settings for columns the file does not have are left behind, and reported.
+- `PATCH /datasets/{id}/schema` with `{"schema": "<schema id or name>"}` does the same for
+  a worksheet already uploaded: it is read again with the schema's settings and put under
+  it, and the schema made for it at upload is dropped if nobody named it. Nothing is imported.
+- `DELETE /schemas/{id}` removes a schema and its versions once no dataset uses it.
+
+A dataset's summary names its schema under `schema`, and `DELETE /datasets/{id}` removes
+one dataset and its rows (see `GET /` for both).
+
 ### Adding to a dataset, and reusing its settings
 
 `POST /datasets/upload?into=<dataset id>` adds a file to a dataset the caller owns. Every
@@ -65,8 +88,8 @@ of the same collection; nothing changes until one of them is imported.
 `POST /datasets/upload?like=<dataset id>` starts new collections from the dataset's
 settings instead, leaving the dataset itself alone.
 
-Either way each worksheet in the response carries `compatibility`, comparing its output
-fields with the dataset's:
+With `into`, `like` or `schema`, each worksheet in the response carries `compatibility`,
+comparing its output fields with the dataset's or the schema's:
 
 | Key | Meaning |
 |---|---|

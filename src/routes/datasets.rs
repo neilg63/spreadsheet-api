@@ -27,7 +27,7 @@ use crate::{
         spec::{self, FieldSpec},
         suggest,
     },
-    models::{CollectionInfo, DatasetInfo, DatasetStatus, Mapping, Me, VersionStatus, Visibility},
+    models::{CollectionInfo, DatasetInfo, DatasetStatus, Mapping, Me, SchemaTemplate, VersionStatus, Visibility},
     store,
 };
 
@@ -330,18 +330,51 @@ pub struct UploadParams {
     /// A dataset of the caller's whose settings each worksheet starts from, in a
     /// collection of its own.
     pub like: Option<String>,
+    /// A schema of the caller's, by id or name, that each worksheet is read with: its
+    /// collection is new, and its settings are a version of that schema.
+    pub schema: Option<String>,
 }
 
-/// The dataset a new upload follows, and whether it joins it or only borrows its settings.
-struct Template {
-    dataset: DatasetInfo,
-    join: bool,
+/// What a new upload follows: a dataset, which it joins or only borrows the settings
+/// of, or a schema, which its collections come under.
+enum Template {
+    Dataset { dataset: DatasetInfo, join: bool },
+    Schema(SchemaTemplate),
 }
 
-/// How a worksheet read with another dataset's settings compares with that dataset:
+impl Template {
+    /// Whether the upload's rows are added to the collection it follows.
+    fn joins(&self) -> bool {
+        matches!(self, Self::Dataset { join: true, .. })
+    }
+
+    fn doc(&self) -> MappingDoc {
+        match self {
+            Self::Dataset { dataset, .. } => dataset.doc(),
+            Self::Schema(schema) => schema.version.doc(),
+        }
+    }
+
+    fn field_spec(&self) -> &[FieldSpec] {
+        match self {
+            Self::Dataset { dataset, .. } => dataset.field_spec(),
+            Self::Schema(schema) => &schema.field_spec,
+        }
+    }
+
+    /// What the worksheet is compared with, for the reader.
+    fn named(&self) -> Value {
+        match self {
+            Self::Dataset { dataset, .. } => json!({ "kind": "dataset", "id": dataset.id, "name": dataset.collection_name }),
+            Self::Schema(schema) => json!({ "kind": "schema", "id": schema.id, "name": schema.name }),
+        }
+    }
+}
+
+/// How a worksheet read with another dataset's settings, or a schema's, compares with it:
 /// the output fields it lacks, those it adds, and those whose type differs. Whole and
 /// decimal numbers count as one type, since a short preview cannot tell them apart.
-fn compatibility(template: &DatasetInfo, doc: &MappingDoc, fields: &[FieldSpec], preview: &SheetPreview) -> Value {
+fn compatibility(template: &Template, doc: &MappingDoc, fields: &[FieldSpec], preview: &SheetPreview) -> Value {
     let same_type = |a: &str, b: &str| {
         let number = |t: &str| t == "integer" || t == "number";
         a == b || (number(a) && number(b)) || a == "null" || b == "null"
@@ -373,7 +406,7 @@ fn compatibility(template: &DatasetInfo, doc: &MappingDoc, fields: &[FieldSpec],
         .collect();
     let key_missing: Vec<&str> = doc.primary_key.iter().map(String::as_str).filter(|key| !found(key)).collect();
     json!({
-        "with": { "id": template.id, "name": template.collection_name },
+        "with": template.named(),
         "compatible": missing.is_empty() && changed.is_empty() && key_missing.is_empty() && preview.errors.is_empty(),
         "missing": missing,
         "added": added,
@@ -390,17 +423,22 @@ fn compatibility(template: &DatasetInfo, doc: &MappingDoc, fields: &[FieldSpec],
 /// mode `{"path": ...}` takes a file from the shared directory.
 /// `?rows=` sets how many rows of each worksheet the response previews. `?into=<dataset>`
 /// adds the file to that dataset's collection, and `?like=<dataset>` starts new
-/// collections from its settings; each worksheet then reports its `compatibility`.
+/// collections from its settings; `?schema=<schema>` starts new collections under a schema
+/// of the caller's. Each worksheet then reports its `compatibility`.
 pub async fn upload(State(state): State<AppState>, caller: Caller, Query(params): Query<UploadParams>, request: Request) -> ApiResult<Json<Value>> {
     let rows = preview_rows(params.rows);
     caller.require_own(Action::Upload)?;
     let allowance = store::touch_principal(&state.db, &caller.me).await?;
     let max_bytes = state.max_upload_bytes(&caller);
-    let template = match (&params.into, &params.like) {
-        (Some(_), Some(_)) => return Err(ApiError::BadRequest("send either into or like, not both".into())),
-        (Some(id), None) => Some(Template { dataset: permitted(&state, Some(&caller), id, Action::Import).await?.0, join: true }),
-        (None, Some(id)) => Some(Template { dataset: permitted(&state, Some(&caller), id, Action::Configure).await?.0, join: false }),
-        (None, None) => None,
+    let template = match (&params.into, &params.like, &params.schema) {
+        (Some(id), None, None) => Some(Template::Dataset { dataset: permitted(&state, Some(&caller), id, Action::Import).await?.0, join: true }),
+        (None, Some(id), None) => Some(Template::Dataset { dataset: permitted(&state, Some(&caller), id, Action::Configure).await?.0, join: false }),
+        (None, None, Some(reference)) => {
+            let schema = store::schema_template(&state.db, &caller.me, reference).await?;
+            Some(Template::Schema(schema.ok_or_else(|| ApiError::NotFound(format!("schema {reference} not found")))?))
+        }
+        (None, None, None) => None,
+        _ => return Err(ApiError::BadRequest("send only one of into, like and schema".into())),
     };
     let is_json = request
         .headers()
@@ -502,7 +540,7 @@ async fn process_upload(state: &AppState, caller: &Caller, file: &SavedFile, sou
     for (index, sheet) in targets {
         let name = match (template, sheet) {
             // every worksheet is offered as a further import of the one collection
-            (Some(Template { dataset, join: true }), _) => dataset.collection_name.clone(),
+            (Some(Template::Dataset { dataset, join: true }), _) => dataset.collection_name.clone(),
             (_, Some(sheet)) => format!("{stem} / {sheet}"),
             (_, None) => stem.clone(),
         };
@@ -529,6 +567,27 @@ async fn process_upload(state: &AppState, caller: &Caller, file: &SavedFile, sou
     }))
 }
 
+/// Settings borrowed for columns this worksheet does not have are left behind, so that
+/// the rest of it is read; what is missing is reported with the comparison. Returns the
+/// preview to go on with, and whether the document was cut down.
+async fn leave_absent(path: &FsPath, index: u32, doc: &mut MappingDoc, preview: SheetPreview, rows: u32) -> ApiResult<(SheetPreview, bool)> {
+    let absent: Vec<usize> = preview
+        .errors
+        .iter()
+        .filter_map(|e| e.path.strip_prefix("fields[")?.strip_suffix("].source")?.parse().ok())
+        .collect();
+    if absent.is_empty() {
+        return Ok((preview, false));
+    }
+    let mut at = 0;
+    doc.fields.retain(|_| {
+        at += 1;
+        !absent.contains(&(at - 1))
+    });
+    let preview = reader::preview(path, index, doc, rows).await?.map_err(ApiError::InvalidMapping)?;
+    Ok((preview, true))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn add_sheet(
     state: &AppState,
@@ -545,7 +604,7 @@ async fn add_sheet(
     let (db, me) = (&state.db, &caller.me);
     // settings borrowed for a collection of its own: a name not already taken, so
     // that an earlier collection's settings are not picked up in their place
-    let borrowed = template.filter(|t| !t.join);
+    let borrowed = template.filter(|t| !t.joins());
     let mut name = name.to_string();
     if borrowed.is_some() {
         let stem = name.clone();
@@ -563,12 +622,16 @@ async fn add_sheet(
     };
     let mut doc = match (&reused, borrowed) {
         (Some(version), _) => version.doc(),
-        (None, Some(template)) => template.dataset.doc(),
+        (None, Some(template)) => template.doc(),
         (None, None) => MappingDoc { source: source.clone(), ..Default::default() },
     };
-    let preview = reader::preview(path, index, &doc, rows).await?.map_err(ApiError::InvalidMapping)?;
+    let mut preview = reader::preview(path, index, &doc, rows).await?.map_err(ApiError::InvalidMapping)?;
     if preview.natural_keys.is_empty() || preview.row_count == 0 {
         return Ok(None);
+    }
+    let mut trimmed = false;
+    if reused.is_none() && borrowed.is_some() {
+        (preview, trimmed) = leave_absent(path, index, &mut doc, preview, rows).await?;
     }
     if reused.is_none() && borrowed.is_none() && !doc.source.no_header {
         // pin what was detected, so the mapping screen shows it and later imports don't re-guess
@@ -578,14 +641,25 @@ async fn add_sheet(
         }
     }
     let (field_spec, definition) = preview_spec(&preview, &doc);
-    let collection = match existing {
+    let mut collection = match existing {
         Some(collection) => collection,
         None => store::create_collection(db, me, name).await?,
     };
-    let schema_id = store::ensure_schema(db, me, &collection, &doc).await?;
-    let version = match reused {
+    // under a schema that is already there, the worksheet starts on that schema's own
+    // version; changing its settings then makes the schema's next version
+    let shared = match template {
+        Some(Template::Schema(schema)) if reused.is_none() => {
+            store::set_collection_schema(db, &collection.id, &schema.id).await?;
+            collection.schema_id = Some(schema.id.clone());
+            // read with fewer settings than the schema has, it needs a version of its own
+            (!trimmed).then(|| schema.version.clone())
+        }
+        _ => None,
+    };
+    let version = match reused.or(shared) {
         Some(version) => version,
         None => {
+            let schema_id = store::ensure_schema(db, me, &collection, &doc).await?;
             let mapping = Mapping::content(&doc, sheet, preview.header_row);
             store::create_version(db, &schema_id, &definition, &field_spec, mapping).await?
         }
@@ -595,9 +669,10 @@ async fn add_sheet(
     let mut overview = sheet_overview(&dataset_id, sheet, index, &preview, &doc, &field_spec);
     overview["collection"] = json!({ "id": collection.id, "name": collection.name, "reused_mapping": version.status == VersionStatus::Published });
     overview["schema_version"] = json!({ "id": version.id, "version": version.version, "status": version.status });
+    overview["schema"] = store::get_dataset(db, &dataset_id).await?.summary()["schema"].take();
     if let Some(template) = template {
-        overview["compatibility"] = compatibility(&template.dataset, &doc, &field_spec, &preview);
-        overview["compatibility"]["joins"] = json!(template.join);
+        overview["compatibility"] = compatibility(template, &doc, &field_spec, &preview);
+        overview["compatibility"]["joins"] = json!(template.joins());
     }
     Ok(Some(overview))
 }
@@ -946,6 +1021,11 @@ async fn save_mapping(
     let schema_id = store::ensure_schema(db, me, &target, doc).await?;
     let mapping = Mapping::content(doc, dataset.sheet.as_deref(), preview.header_row);
     let same_collection = target.id == dataset.collection_id;
+    // saved again as it already stands: the version it is on will do, which matters for
+    // a schema shared by several collections, where every new version is everyone's
+    if same_collection && *definition == dataset.definition {
+        return Ok(());
+    }
     if same_collection && store::version_is_private_draft(db, &dataset.version_id, &dataset.id).await? {
         store::update_draft_version(db, &dataset.version_id, definition, field_spec, mapping).await?;
     } else {
@@ -953,6 +1033,69 @@ async fn save_mapping(
         store::retarget_dataset(db, &dataset.id, &version.id, &target.id).await?;
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaRequest {
+    /// A schema of the dataset owner's, by id or name.
+    pub schema: String,
+}
+
+/// PATCH /datasets/{id}/schema: puts a dataset under a schema that already exists, so
+/// that a worksheet is read with settings made once for another. Body: `{"schema": "<id
+/// or name>"}`. The worksheet is read again with the schema's current version and the
+/// response is as for configure, with `compatibility` in the preview. The dataset goes
+/// onto that version itself, or onto a new one where the worksheet lacks some of its
+/// columns; nothing is imported.
+pub async fn apply_schema(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(id): Path<String>,
+    Query(params): Query<PreviewParams>,
+    Json(body): Json<SchemaRequest>,
+) -> ApiResult<Json<Value>> {
+    let db = &state.db;
+    store::touch_principal(db, &caller.me).await?;
+    let (dataset, _) = permitted(&state, Some(&caller), &id, Action::Configure).await?;
+    let me = Me::parse(&dataset.owner)?;
+    if dataset.status == DatasetStatus::Importing {
+        return Err(ApiError::Conflict("this dataset is being imported; try again when it finishes".into()));
+    }
+    if !store::plan_features(db, &dataset.owner).await?.iter().any(|f| f == "custom_schema") {
+        return Err(ApiError::Forbidden("using a schema again needs a plan with the 'custom_schema' feature".into()));
+    }
+    let reference = body.schema.trim();
+    let schema = store::schema_template(db, &me, reference).await?.ok_or_else(|| ApiError::NotFound(format!("schema {reference} not found")))?;
+    let path = dataset.require_source()?;
+    let rows = preview_rows(params.rows);
+    let mut doc = schema.version.doc();
+    let preview = reader::preview(&path, dataset.sheet_index(), &doc, rows).await?.map_err(ApiError::InvalidMapping)?;
+    let (preview, trimmed) = leave_absent(&path, dataset.sheet_index(), &mut doc, preview, rows).await?;
+    let (field_spec, definition) = preview_spec(&preview, &doc);
+
+    store::set_collection_schema(db, &dataset.collection_id, &schema.id).await?;
+    let version = if trimmed {
+        let mapping = Mapping::content(&doc, dataset.sheet.as_deref(), preview.header_row);
+        store::create_version(db, &schema.id, &definition, &field_spec, mapping).await?
+    } else {
+        schema.version.clone()
+    };
+    if version.id != dataset.version_id {
+        store::retarget_dataset(db, &dataset.id, &version.id, &dataset.collection_id).await?;
+    }
+    if dataset.schema_id != schema.id {
+        store::drop_unused_schema(db, &dataset.schema_id).await?;
+    }
+
+    let template = Template::Schema(schema);
+    let mut overview = sheet_overview(&dataset.id, dataset.sheet.as_deref(), dataset.sheet_index(), &preview, &doc, &field_spec);
+    overview["compatibility"] = compatibility(&template, &doc, &field_spec, &preview);
+    overview["compatibility"]["joins"] = json!(false);
+    let dataset = store::get_dataset(db, &id).await?;
+    overview["collection"] = json!({ "id": dataset.collection_id, "name": dataset.collection_name, "reused_mapping": false });
+    overview["schema"] = dataset.summary()["schema"].take();
+    Ok(Json(json!({ "dataset": dataset.summary(), "saved": true, "definition": dataset.definition, "preview": overview })))
 }
 
 /// PATCH /datasets/{id}/import: imports every row with the saved mapping.

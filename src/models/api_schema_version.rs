@@ -39,6 +39,15 @@ impl VersionInfo {
     }
 }
 
+/// A schema a new upload is read with: the version it starts from and that version's fields.
+#[derive(Debug, Clone)]
+pub struct SchemaTemplate {
+    pub id: String,
+    pub name: String,
+    pub version: VersionInfo,
+    pub field_spec: Vec<FieldSpec>,
+}
+
 /// The mapping document saved in a definition's `x_mapping`. Versions saved before the
 /// keys were snake-cased hold it under `x-mapping`, which is still read.
 pub fn mapping_from_definition(definition: &Value) -> MappingDoc {

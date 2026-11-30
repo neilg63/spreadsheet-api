@@ -369,6 +369,9 @@ mod tests {
             definition: json!({}),
             field_spec: None,
             schema_id: String::new(),
+            schema_name: String::new(),
+            schema_description: None,
+            schema_custom: false,
         }
     }
 

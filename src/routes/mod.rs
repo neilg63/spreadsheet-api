@@ -1,4 +1,5 @@
 pub mod datasets;
+pub mod schemas;
 
 use std::sync::Arc;
 
@@ -91,8 +92,11 @@ pub fn router(state: AppState) -> Router {
         .route("/datasets/{id}/export", get(datasets::export))
         .route("/datasets/{id}/preview", get(datasets::preview))
         .route("/datasets/{id}/configure", patch(datasets::configure))
+        .route("/datasets/{id}/schema", patch(datasets::apply_schema))
         .route("/datasets/{id}/import", patch(datasets::import))
-        .route("/datasets/{id}/access", patch(datasets::access));
+        .route("/datasets/{id}/access", patch(datasets::access))
+        .route("/schemas", get(schemas::list))
+        .route("/schemas/{id}", patch(schemas::update).delete(schemas::remove));
     if state.auth.mode == AuthMode::Demo {
         routes = routes
             .route("/auth/{provider}/login", get(oauth::login))
@@ -141,7 +145,12 @@ async fn welcome(State(state): State<AppState>) -> Json<Value> {
             "method": "POST",
             "path": "/datasets/upload",
             "type": "multipart/form-data, or application/json in service mode",
-            "query_params": { "rows": rows },
+            "query_params": {
+                "rows": rows,
+                "into": "A dataset of the caller's: the file's rows are added to its collection",
+                "like": "A dataset of the caller's: new collections start from its settings",
+                "schema": "A schema of the caller's, by id or name: new collections come under it and start from its current version"
+            },
             "body_params": {
                 "file": "multipart: the spreadsheet (xlsx, xlsm, xlsb, xls, ods, csv, tsv)",
                 "source": "Optional JSON on how to read the file: header_row, data_start, sheet options (see /mapping/options)",
@@ -180,6 +189,16 @@ async fn welcome(State(state): State<AppState>) -> Json<Value> {
             },
             "access": "the owner; an access token needs configure",
             "description": "Save the mapping document as a schema version and return a fresh preview. GET /mapping/options lists the values each part accepts"
+        },
+        "apply_schema": {
+            "method": "PATCH",
+            "path": "/datasets/{id}/schema",
+            "type": "application/json",
+            "path_params": id,
+            "query_params": { "rows": rows },
+            "body_params": { "schema": "A schema of the owner's, by id or name" },
+            "access": "the owner, on a plan with custom_schema; an access token needs configure",
+            "description": "Put the dataset under a schema that already exists and read its worksheet with that schema's settings. Returns a fresh preview with its compatibility; nothing is imported"
         },
         "import": {
             "method": "PATCH",
@@ -236,6 +255,29 @@ async fn welcome(State(state): State<AppState>) -> Json<Value> {
             "query_params": { "limit": "Datasets per page", "start": "Offset of the first one", "page": "1-based page, as an alternative to start" },
             "access": "signed-in callers, not guests",
             "description": "The caller's datasets, newest first"
+        },
+        "schemas": {
+            "method": "GET",
+            "path": "/schemas",
+            "query_params": { "limit": "Schemas per page", "start": "Offset of the first one", "page": "1-based page, as an alternative to start" },
+            "access": "signed-in callers, not guests; an access token needs read",
+            "description": "The caller's schemas, the most recently changed first: each with its name and description, its current version and fields, and the collections that use it"
+        },
+        "schema_update": {
+            "method": "PATCH",
+            "path": "/schemas/{id}",
+            "type": "application/json",
+            "path_params": { "id": "The schema's id, from GET /schemas or a dataset's schema" },
+            "body_params": { "name": "A name of its own, unique among the caller's schemas", "description": "What the schema is for; empty clears it" },
+            "access": "the owner, on a plan with custom_schema; an access token needs configure",
+            "description": "Name and describe a schema. A named schema is kept when its last dataset is deleted, and can be used for other files with POST /datasets/upload?schema="
+        },
+        "schema_delete": {
+            "method": "DELETE",
+            "path": "/schemas/{id}",
+            "path_params": { "id": "The schema's id" },
+            "access": "the owner; an access token needs delete",
+            "description": "Remove a schema and its versions. Refused while any dataset uses it"
         },
         "me": {
             "method": "GET",

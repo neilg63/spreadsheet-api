@@ -22,7 +22,7 @@ pub mod mapping;
 pub mod plan;
 pub mod principal;
 
-pub use api_schema_version::{FieldSpec, VersionInfo, VersionStatus};
+pub use api_schema_version::{FieldSpec, SchemaTemplate, VersionInfo, VersionStatus};
 pub use collection::{CollectionInfo, Visibility};
 pub use dataset::{DatasetInfo, DatasetStatus};
 pub use mapping::Mapping;

@@ -7,14 +7,14 @@
 //! Re-uploading a sheet whose collection already exists reuses that collection's latest
 //! schema version, so the same field mapping and primary key apply automatically.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection, sqlite::SqliteRow};
 
 use crate::{
     config::config,
     db::{self, Database, NOW, after, parse_json},
     error::{ApiError, ApiResult},
-    models::{Allowance, CollectionInfo, DatasetInfo, DatasetStatus, FieldSpec, Mapping, Me, Plan, VersionInfo, VersionStatus, Visibility},
+    models::{Allowance, CollectionInfo, DatasetInfo, DatasetStatus, FieldSpec, Mapping, Me, Plan, SchemaTemplate, VersionInfo, VersionStatus, Visibility},
     sheet::mapping::MappingDoc,
 };
 
@@ -236,6 +236,192 @@ pub async fn ensure_schema(db: &Database, me: &Me, collection: &CollectionInfo, 
     Ok(id)
 }
 
+/// The version of a schema that new work starts from: the latest published one, or the
+/// latest of all while nothing has been published.
+const STARTING_VERSION: &str = "SELECT id FROM api_schema_versions WHERE schema_id = s.id ORDER BY status = 'published' DESC, version DESC LIMIT 1";
+
+/// A schema of the caller's to read a new file with, by id or else by name: its
+/// starting version and that version's fields.
+pub async fn schema_template(db: &Database, me: &Me, id_or_name: &str) -> ApiResult<Option<SchemaTemplate>> {
+    let row = sqlx::query(&format!(
+        "SELECT s.id, s.name, v.id AS version_id, v.version, v.status, v.definition, v.field_spec
+           FROM api_schemas s JOIN api_schema_versions v ON v.id = ({STARTING_VERSION})
+          WHERE s.owner = ?1 AND (s.id = ?2 OR s.name = ?2) ORDER BY s.id = ?2 DESC LIMIT 1"
+    ))
+    .bind(me.id())
+    .bind(id_or_name)
+    .fetch_optional(db)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    Ok(Some(SchemaTemplate {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        version: VersionInfo {
+            id: row.try_get("version_id")?,
+            version: row.try_get("version")?,
+            status: VersionStatus::parse(&row.try_get::<String, _>("status")?),
+            definition: parse_json(row.try_get("definition")?),
+        },
+        field_spec: parse_json(row.try_get("field_spec")?),
+    }))
+}
+
+/// Puts a collection under a schema that already exists, so that its datasets are
+/// versions of that schema and not of one of its own.
+pub async fn set_collection_schema(db: &Database, collection_id: &str, schema_id: &str) -> ApiResult<()> {
+    sqlx::query(&format!("UPDATE collections SET schema_id = ?, updated_at = {NOW} WHERE id = ?")).bind(schema_id).bind(collection_id).execute(db).await?;
+    Ok(())
+}
+
+/// Removes a schema nobody named once no collection and no dataset uses it: the one made
+/// for a collection that has since been put under another.
+pub async fn drop_unused_schema(db: &Database, schema_id: &str) -> ApiResult<()> {
+    sqlx::query(
+        "DELETE FROM api_schemas WHERE id = ?1 AND inferred = 1
+            AND NOT EXISTS (SELECT 1 FROM collections WHERE schema_id = ?1)
+            AND NOT EXISTS (SELECT 1 FROM datasets d JOIN api_schema_versions v ON v.id = d.schema_version WHERE v.schema_id = ?1)",
+    )
+    .bind(schema_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The columns a schema's settings read from, as far as its definition says: the source
+/// of each property a setting places, and the name of each top-level property left as it
+/// was, which is its column's. Properties placed by groups and pattern rules are not listed.
+fn expected_columns(definition: &Value) -> Vec<String> {
+    fn walk(node: &Value, top: bool, out: &mut Vec<String>) {
+        let Some(properties) = node.get("properties").and_then(Value::as_object) else { return };
+        for (name, child) in properties {
+            match child.get("x_source").and_then(Value::as_str) {
+                Some(source) => out.push(source.to_string()),
+                None if child.get("properties").is_some() => walk(child, false, out),
+                None if top => out.push(name.clone()),
+                None => {}
+            }
+        }
+    }
+    let mut out = vec![];
+    walk(definition, true, &mut out);
+    out
+}
+
+/// A page of the caller's schemas, the most recently changed first, with how many there
+/// are in all. Each comes with its starting version, that version's fields, and what uses it.
+pub async fn list_schemas(db: &Database, me: &Me, start: u32, limit: u32) -> ApiResult<(u64, Vec<Value>)> {
+    let owner = me.id();
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM api_schemas WHERE owner = ?").bind(&owner).fetch_one(db).await?;
+    let rows = sqlx::query(&format!(
+        "SELECT s.id, s.name, s.description, s.inferred, s.created_at, s.updated_at,
+                v.id AS version_id, v.version, v.status, v.field_spec, v.definition,
+                (SELECT count(*) FROM api_schema_versions WHERE schema_id = s.id) AS versions,
+                (SELECT count(*) FROM datasets d JOIN api_schema_versions dv ON dv.id = d.schema_version WHERE dv.schema_id = s.id) AS datasets,
+                (SELECT json_group_array(json_object('id', c.id, 'name', c.name)) FROM collections c WHERE c.schema_id = s.id) AS collections
+           FROM api_schemas s LEFT JOIN api_schema_versions v ON v.id = ({STARTING_VERSION})
+          WHERE s.owner = ? ORDER BY s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?"
+    ))
+    .bind(&owner)
+    .bind(limit)
+    .bind(start)
+    .fetch_all(db)
+    .await?;
+    let schemas = rows.iter().map(schema_summary).collect::<ApiResult<Vec<_>>>()?;
+    Ok((total as u64, schemas))
+}
+
+fn schema_summary(row: &SqliteRow) -> ApiResult<Value> {
+    let fields: Vec<FieldSpec> = parse_json(row.try_get("field_spec")?);
+    let definition: Value = parse_json(row.try_get("definition")?);
+    let collections: Value = parse_json(row.try_get("collections")?);
+    let version_id: Option<String> = row.try_get("version_id")?;
+    Ok(json!({
+        "id": row.try_get::<String, _>("id")?,
+        "name": row.try_get::<String, _>("name")?,
+        "description": row.try_get::<Option<String>, _>("description")?,
+        "custom": !row.try_get::<bool, _>("inferred")?,
+        "version": version_id.map(|id| json!({ "id": id, "version": row.try_get::<i64, _>("version").unwrap_or(1), "status": row.try_get::<String, _>("status").unwrap_or_default() })),
+        "versions": row.try_get::<i64, _>("versions")?,
+        "fields": fields.iter().map(|f| json!({ "path": f.path, "type": f.field_type, "required": f.required })).collect::<Vec<_>>(),
+        "primary_key": definition.get("x_primary_key").cloned().unwrap_or_else(|| json!([])),
+        "columns": expected_columns(&definition),
+        "datasets": row.try_get::<i64, _>("datasets")?,
+        "collections": if collections.is_array() { collections } else { json!([]) },
+        "created_at": row.try_get::<String, _>("created_at")?,
+        "updated_at": row.try_get::<String, _>("updated_at")?,
+    }))
+}
+
+/// One schema of the caller's, as the list gives it.
+pub async fn get_schema(db: &Database, me: &Me, id: &str) -> ApiResult<Value> {
+    let row = sqlx::query(&format!(
+        "SELECT s.id, s.name, s.description, s.inferred, s.created_at, s.updated_at,
+                v.id AS version_id, v.version, v.status, v.field_spec, v.definition,
+                (SELECT count(*) FROM api_schema_versions WHERE schema_id = s.id) AS versions,
+                (SELECT count(*) FROM datasets d JOIN api_schema_versions dv ON dv.id = d.schema_version WHERE dv.schema_id = s.id) AS datasets,
+                (SELECT json_group_array(json_object('id', c.id, 'name', c.name)) FROM collections c WHERE c.schema_id = s.id) AS collections
+           FROM api_schemas s LEFT JOIN api_schema_versions v ON v.id = ({STARTING_VERSION})
+          WHERE s.owner = ? AND s.id = ?"
+    ))
+    .bind(me.id())
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| ApiError::NotFound(format!("schema {id} not found")))?;
+    schema_summary(&row)
+}
+
+/// Gives a schema of the caller's a name, a description or both. A description of
+/// nothing but spaces clears it. From then on the schema counts as named by its owner:
+/// it is kept when its last dataset goes.
+pub async fn update_schema(db: &Database, me: &Me, id: &str, name: Option<&str>, description: Option<&str>) -> ApiResult<()> {
+    let owner = me.id();
+    let mut tx = db::write(db).await?;
+    let found: Option<String> = sqlx::query_scalar("SELECT name FROM api_schemas WHERE owner = ? AND id = ?").bind(&owner).bind(id).fetch_optional(&mut *tx).await?;
+    let Some(current) = found else { return Err(ApiError::NotFound(format!("schema {id} not found"))) };
+    if let Some(name) = name.filter(|name| *name != current) {
+        let taken: Option<String> = sqlx::query_scalar("SELECT id FROM api_schemas WHERE owner = ? AND name = ? AND id != ?")
+            .bind(&owner)
+            .bind(name)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if taken.is_some() {
+            return Err(ApiError::Conflict(format!("you already have a schema named '{name}'")));
+        }
+        sqlx::query("UPDATE api_schemas SET name = ? WHERE id = ?").bind(name).bind(id).execute(&mut *tx).await?;
+    }
+    if let Some(description) = description {
+        let description = Some(description.trim()).filter(|d| !d.is_empty());
+        sqlx::query("UPDATE api_schemas SET description = ? WHERE id = ?").bind(description).bind(id).execute(&mut *tx).await?;
+    }
+    sqlx::query(&format!("UPDATE api_schemas SET inferred = 0, updated_at = {NOW} WHERE id = ?")).bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Deletes a schema of the caller's with its versions, once nothing uses it.
+pub async fn delete_schema(db: &Database, me: &Me, id: &str) -> ApiResult<()> {
+    let mut tx = db::write(db).await?;
+    let found: Option<String> = sqlx::query_scalar("SELECT id FROM api_schemas WHERE owner = ? AND id = ?").bind(me.id()).bind(id).fetch_optional(&mut *tx).await?;
+    if found.is_none() {
+        return Err(ApiError::NotFound(format!("schema {id} not found")));
+    }
+    let in_use: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM datasets d JOIN api_schema_versions v ON v.id = d.schema_version WHERE v.schema_id = ?1)
+              + (SELECT count(*) FROM collections WHERE schema_id = ?1 AND EXISTS (SELECT 1 FROM datasets WHERE collection_id = collections.id))",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if in_use > 0 {
+        return Err(ApiError::Conflict("this schema is in use: delete the datasets made with it first".into()));
+    }
+    sqlx::query("DELETE FROM api_schemas WHERE id = ?").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn latest_version(db: &Database, schema_id: &str) -> ApiResult<Option<VersionInfo>> {
     let row = sqlx::query("SELECT id, version, status, definition FROM api_schema_versions WHERE schema_id = ? ORDER BY version DESC LIMIT 1")
         .bind(schema_id)
@@ -423,10 +609,12 @@ const DATASET_SQL: &str = "SELECT d.id, d.owner, d.status, d.sheet, d.series, d.
         d.created_at, d.mapping_deadline, d.expires_at, d.upload_id,
         u.storage_key, u.purged_at, u.sheets, u.filename,
         c.id AS collection_id, c.name AS collection_name, c.visibility, c.primary_key, c.current_id,
-        v.id AS version_id, v.version, v.status AS version_status, v.definition, v.field_spec, v.schema_id
+        v.id AS version_id, v.version, v.status AS version_status, v.definition, v.field_spec, v.schema_id,
+        s.name AS schema_name, s.description AS schema_description, s.inferred AS schema_inferred
    FROM datasets d
    JOIN collections c ON c.id = d.collection_id
    JOIN api_schema_versions v ON v.id = d.schema_version
+   JOIN api_schemas s ON s.id = v.schema_id
    LEFT JOIN uploads u ON u.id = d.upload_id";
 
 fn dataset_info(row: &SqliteRow) -> ApiResult<DatasetInfo> {
@@ -460,6 +648,9 @@ fn dataset_info(row: &SqliteRow) -> ApiResult<DatasetInfo> {
         definition: parse_json(json("definition")?),
         field_spec: json("field_spec")?.and_then(|s| serde_json::from_str(&s).ok()),
         schema_id: row.try_get("schema_id")?,
+        schema_name: row.try_get("schema_name")?,
+        schema_description: row.try_get("schema_description")?,
+        schema_custom: !row.try_get::<bool, _>("schema_inferred")?,
     })
 }
 
@@ -651,9 +842,10 @@ pub async fn delete_dataset(db: &Database, dataset: &DatasetInfo) -> ApiResult<D
     let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM datasets WHERE collection_id = ?").bind(collection).fetch_one(&mut *tx).await?;
     if remaining == 0 {
         sqlx::query("DELETE FROM collections WHERE id = ?").bind(collection).execute(&mut *tx).await?;
-        // the schema goes once no collection and no dataset uses it
+        // a schema nobody named goes once no collection and no dataset uses it; one given
+        // a name of its own is kept, to be used again or deleted from the schema list
         sqlx::query(
-            "DELETE FROM api_schemas WHERE id = ?1
+            "DELETE FROM api_schemas WHERE id = ?1 AND inferred = 1
                 AND NOT EXISTS (SELECT 1 FROM collections WHERE schema_id = ?1)
                 AND NOT EXISTS (SELECT 1 FROM datasets d JOIN api_schema_versions v ON v.id = d.schema_version WHERE v.schema_id = ?1)",
         )
