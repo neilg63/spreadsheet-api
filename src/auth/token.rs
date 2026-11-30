@@ -42,6 +42,8 @@ pub enum Action {
     /// Preview, change the mapping and set who may read.
     Configure,
     Import,
+    /// Remove a dataset and its rows: DELETE /datasets/{id}.
+    Delete,
 }
 
 /// Limits a grant puts on reading.

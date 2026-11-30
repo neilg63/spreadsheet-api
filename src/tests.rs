@@ -803,6 +803,53 @@ async fn a_file_uploaded_into_a_dataset_is_checked_against_it_and_appended() {
 }
 
 #[tokio::test]
+async fn deleting_a_dataset_removes_its_rows_and_falls_back_to_the_import_before_it() {
+    let app = app().await;
+    let (first, _) = upload_csv(&app, "id,name\n1,a\n2,b\n").await;
+    let (_, imported, _) = send(&app, "PATCH", &format!("/datasets/{first}/import"), &[], Some(json!({}))).await;
+    let collection = imported["dataset"]["collection"]["id"].as_str().unwrap().to_string();
+    let (second, _) = upload_csv_to(&app, &format!("/datasets/upload?into={first}"), "id,name\n3,c\n").await;
+    let (status, _, _) = send(&app, "PATCH", &format!("/datasets/{second}/import"), &[], Some(json!({ "mode": "append" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let source = |id: &str| {
+        let id = id.to_string();
+        let app = app.clone();
+        async move { get(&app, &format!("/datasets?limit=50")).await["datasets"].as_array().unwrap().iter().find(|d| d["id"] == id.as_str()).cloned() }
+    };
+    assert_eq!(source(&second).await.unwrap()["source_available"], true);
+
+    // another tenant cannot delete it, and is told nothing about it
+    let (status, _, _) = send(&app, "DELETE", &format!("/datasets/{second}"), &[("x-user-ref", "someone-else")], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // the latest import goes: the collection serves the one before it again
+    let (status, gone, _) = send(&app, "DELETE", &format!("/datasets/{second}"), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["deleted"], second.as_str());
+    assert_eq!(gone["collection"]["current"], first.as_str());
+    assert_eq!(gone["collection"]["removed"], false);
+    assert_eq!(gone["source_removed"], true);
+    assert_eq!(send(&app, "GET", &format!("/datasets/{second}"), &[], None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, "DELETE", &format!("/datasets/{second}"), &[], None).await.0, StatusCode::NOT_FOUND);
+    assert!(source(&second).await.is_none());
+    let (status, lasting, _) = send(&app, "GET", &format!("/datasets/{collection}"), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{lasting}");
+    assert_eq!(lasting["total"], 2);
+    assert_eq!(lasting["dataset"]["id"], first.as_str());
+    assert_eq!(lasting["dataset"]["status"], "imported");
+
+    // the last one takes the collection with it, and its name is free again
+    let (status, gone, _) = send(&app, "DELETE", &format!("/datasets/{first}"), &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    assert_eq!(gone["collection"]["removed"], true);
+    assert_eq!(send(&app, "GET", &format!("/datasets/{collection}"), &[], None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&app, "/datasets").await["total"], 0);
+    let (again, sheet) = upload_csv(&app, "id,name\n1,a\n").await;
+    assert_eq!(sheet["collection"]["name"], imported["dataset"]["collection"]["name"]);
+    assert_eq!(send(&app, "DELETE", &format!("/datasets/{again}"), &[], None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn a_compound_primary_key_decides_which_appended_rows_update_and_which_are_new() {
     let app = app().await;
     let (first, _) = upload_csv(&app, "sku,region,qty\na,north,1\na,south,2\nb,north,3\n").await;
@@ -955,7 +1002,7 @@ async fn home_lists_every_route_with_its_method_and_parameters() {
     for expected in [
         ("GET", "/"), ("POST", "/datasets/upload"), ("GET", "/datasets"), ("GET", "/datasets/{id}"), ("GET", "/datasets/{id}/export"),
         ("GET", "/datasets/{id}/preview"), ("PATCH", "/datasets/{id}/configure"), ("PATCH", "/datasets/{id}/import"),
-        ("PATCH", "/datasets/{id}/access"), ("GET", "/auth/me"), ("GET", "/mapping/options"),
+        ("PATCH", "/datasets/{id}/access"), ("DELETE", "/datasets/{id}"), ("GET", "/auth/me"), ("GET", "/mapping/options"),
     ] {
         assert!(listed.contains(&expected), "{expected:?} is not listed");
     }

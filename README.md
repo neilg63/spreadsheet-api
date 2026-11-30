@@ -200,7 +200,7 @@ may do only what the grants list.
 | Part | Values |
 |---|---|
 | `resource` | `datasets` (everything the token's own principal owns, and the right to create more), `dataset/<id>`, `collection/<id>` |
-| `actions` | `read` (query rows, list datasets), `export`, `upload`, `configure` (preview, mapping, visibility), `import` |
+| `actions` | `read` (query rows, list datasets), `export`, `upload`, `configure` (preview, mapping, visibility), `import`, `delete` |
 | `constraints` | For reading. `filter`: always applied, in either filter form. `fields`: the only fields returned. `max_page_size`: caps `limit` |
 
 Two tokens cover most uses. The application's server sends a **management token**

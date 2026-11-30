@@ -71,7 +71,7 @@ impl AppState {
 
 pub fn router(state: AppState) -> Router {
     let mut cors = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::DELETE, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, HeaderName::from_static("x-user-ref")])
         .expose_headers([header::RETRY_AFTER]);
     cors = if state.auth.cors_origins.is_empty() {
@@ -87,7 +87,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/me", get(oauth::me))
         .route("/datasets", get(datasets::list))
         .route("/datasets/upload", post(datasets::upload))
-        .route("/datasets/{id}", get(datasets::show))
+        .route("/datasets/{id}", get(datasets::show).delete(datasets::remove))
         .route("/datasets/{id}/export", get(datasets::export))
         .route("/datasets/{id}/preview", get(datasets::preview))
         .route("/datasets/{id}/configure", patch(datasets::configure))
@@ -188,7 +188,7 @@ async fn welcome(State(state): State<AppState>) -> Json<Value> {
             "path_params": id,
             "body_params": { "mode": "replace (default) or upsert, which needs a primary key" },
             "access": "the owner; an access token needs import",
-            "description": "Import every row and publish the endpoint. The source file is deleted once all its worksheets are imported"
+            "description": "Import every row and publish the endpoint. The source file is kept until its plan's retention runs out, so the mapping can be changed and imported again"
         },
         "access": {
             "method": "PATCH",
@@ -198,6 +198,13 @@ async fn welcome(State(state): State<AppState>) -> Json<Value> {
             "body_params": { "visibility": "unlisted (default: anyone with the id), public or private (the owner and access tokens only)" },
             "access": "the owner; an access token needs configure",
             "description": "Set who may read the imported rows"
+        },
+        "delete": {
+            "method": "DELETE",
+            "path": "/datasets/{id}",
+            "path_params": id,
+            "access": "the owner; an access token needs delete",
+            "description": "Remove the dataset and its rows for good. If its collection served it, the import before it is served again; the collection goes with its last dataset and the source file with its last worksheet. Refused while the dataset is importing"
         },
         "dataset": {
             "method": "GET",
@@ -272,7 +279,7 @@ async fn welcome(State(state): State<AppState>) -> Json<Value> {
         "default_page_size": config().default_page_size,
         "max_page_size": config().max_page_size,
         "auth": auth,
-        "access_tokens": "Authorization: Bearer <JWT signed by a registered application>; its grants name the actions (read, export, upload, configure, import) it allows on which datasets",
+        "access_tokens": "Authorization: Bearer <JWT signed by a registered application>; its grants name the actions (read, export, upload, configure, import, delete) it allows on which datasets",
         "routes": routes
     }))
 }

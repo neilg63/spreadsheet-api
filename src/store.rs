@@ -621,6 +621,80 @@ pub async fn finish_import(
     Ok(())
 }
 
+/// What deleting a dataset took with it.
+#[derive(Debug, Default)]
+pub struct Deleted {
+    /// The import the collection serves now, if the deleted one was current and an
+    /// earlier one could take its place.
+    pub now_current: Option<String>,
+    /// True when the collection held nothing else and went too.
+    pub collection_removed: bool,
+    /// True when no other worksheet used the source file, so it went too.
+    pub source_removed: bool,
+}
+
+/// Deletes one dataset with its rows. If it was the import its collection serves, the
+/// newest earlier import takes its place. A collection left with no datasets goes,
+/// with its schema; so does a source file no other dataset was read from.
+pub async fn delete_dataset(db: &Database, dataset: &DatasetInfo) -> ApiResult<Deleted> {
+    let mut deleted = Deleted::default();
+    let mut tx = db::write(db).await?;
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM datasets WHERE id = ?").bind(&dataset.id).fetch_optional(&mut *tx).await?;
+    match status.as_deref() {
+        None => return Err(ApiError::NotFound(format!("dataset {} not found", dataset.id))),
+        Some("importing") => return Err(ApiError::Conflict("this dataset is being imported: delete it once that has finished".into())),
+        Some(_) => {}
+    }
+    // rows go with the dataset; the collection's current_id is cleared if it pointed here
+    sqlx::query("DELETE FROM datasets WHERE id = ?").bind(&dataset.id).execute(&mut *tx).await?;
+    let collection = &dataset.collection_id;
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM datasets WHERE collection_id = ?").bind(collection).fetch_one(&mut *tx).await?;
+    if remaining == 0 {
+        sqlx::query("DELETE FROM collections WHERE id = ?").bind(collection).execute(&mut *tx).await?;
+        // the schema goes once no collection and no dataset uses it
+        sqlx::query(
+            "DELETE FROM api_schemas WHERE id = ?1
+                AND NOT EXISTS (SELECT 1 FROM collections WHERE schema_id = ?1)
+                AND NOT EXISTS (SELECT 1 FROM datasets d JOIN api_schema_versions v ON v.id = d.schema_version WHERE v.schema_id = ?1)",
+        )
+        .bind(&dataset.schema_id)
+        .execute(&mut *tx)
+        .await?;
+        deleted.collection_removed = true;
+    } else if dataset.current_id.as_deref() == Some(dataset.id.as_str()) {
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM datasets WHERE collection_id = ? AND status IN ('imported', 'superseded') ORDER BY series DESC LIMIT 1",
+        )
+        .bind(collection)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(previous) = &previous {
+            sqlx::query(&format!("UPDATE datasets SET status = 'imported', updated_at = {NOW} WHERE id = ?")).bind(previous).execute(&mut *tx).await?;
+            sqlx::query(&format!("UPDATE collections SET current_id = ?, updated_at = {NOW} WHERE id = ?"))
+                .bind(previous)
+                .bind(collection)
+                .execute(&mut *tx)
+                .await?;
+        }
+        deleted.now_current = previous;
+    }
+    let mut storage_key: Option<String> = None;
+    if let Some(upload_id) = &dataset.upload_id {
+        storage_key = sqlx::query_scalar(
+            "DELETE FROM uploads WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM datasets WHERE upload_id = ?1) RETURNING storage_key",
+        )
+        .bind(upload_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    if let Some(key) = &storage_key {
+        remove_upload_file(key);
+        deleted.source_removed = true;
+    }
+    Ok(deleted)
+}
+
 pub fn remove_upload_file(storage_key: &str) {
     // storage keys are generated file names; never follow anything path-like
     if storage_key.contains('/') || storage_key.contains('\\') || storage_key.starts_with('.') {

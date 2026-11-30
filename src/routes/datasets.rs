@@ -829,6 +829,20 @@ pub async fn access(State(state): State<AppState>, caller: Caller, Path(id): Pat
     Ok(Json(json!({ "dataset": dataset.summary() })))
 }
 
+/// DELETE /datasets/{id}: removes the dataset and its rows for good. Only this import
+/// goes: if its collection served it, the import before it is served again. The
+/// collection goes with its last dataset, and the source file with the last worksheet
+/// read from it.
+pub async fn remove(State(state): State<AppState>, caller: Caller, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let (dataset, _) = permitted(&state, Some(&caller), &id, Action::Delete).await?;
+    let deleted = store::delete_dataset(&state.db, &dataset).await?;
+    Ok(Json(json!({
+        "deleted": dataset.id,
+        "collection": { "id": dataset.collection_id, "name": dataset.collection_name, "current": deleted.now_current, "removed": deleted.collection_removed },
+        "source_removed": deleted.source_removed,
+    })))
+}
+
 /// GET /datasets/{id}/preview: re-reads the source file with the saved mapping.
 /// `?rows=` sets how many rows come back.
 pub async fn preview(
