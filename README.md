@@ -286,7 +286,10 @@ typos get caught. Validation errors come back together, each tied to the widget 
     { "source": "name", "searchable": true },
     { "source": "Unit Price", "path": "price.amount", "type": "number", "precision": 2 },
     { "source": "D", "path": "in_stock", "type": "boolean" },
-    { "source": "tags", "format": "text[](;)" }
+    { "source": "tags", "format": "text[](;)" },
+    { "source": "first_name", "path": "name", "join": { "with": ["middle_name", "last_name"] } },
+    { "source": "day", "path": "starts_at", "join": { "with": ["start_time"], "mode": "datetime" } },
+    { "source": "screen", "type": "integer", "parts": { "names": ["width", "height"], "separator": "x" } }
   ],
   "patterns": [{ "source": "sales_[year]", "target": "sales[].{year}{units}", "type": "integer" }],
   "exclude": ["colour", "width..depth"],
@@ -308,6 +311,8 @@ typos get caught. Validation errors come back together, each tied to the widget 
 | `fields[].type` / `format` / `precision` | `string`, `integer`, `number`, `boolean`, `date`, `datetime`, `time`, `array`, or any library format such as `d2`, `truthy(si,no)`, `dt:%d/%m/%Y`, `int[](\|)` (`-k col\|fmt`). |
 | `fields[].default`, `datetime`, `decimal_comma` | Per-column overrides. |
 | `fields[].omit_empty` | Leaves the key out of a row whose cell is empty. For numbers, yes/no values, dates and times that means null: nothing there, or nothing readable as the type. For text it means null or an empty string. A nested object left with nothing in it goes too. `omit_nulls` does this for nulls in every column. |
+| `fields[].join` | Joins other columns onto this one, under this field's path (`-k a+b`). `with` lists them in order, each named as `source` is. `mode: "text"` (the default) joins the cells as they are written with `separator` between them (a space unless given, `""` for none); an empty cell is passed over unless `keep_empty` is set. `mode: "datetime"` takes one other column and makes one datetime of a date and a time of day, whichever column holds which; times are read as typed (`17:45`, `5:45 PM`, `3pm`, `11.47`), a date with no time is midnight, and the result follows the field's `type` or `datetime` style, else the sheet's. The other columns are left out of the row unless `keep_sources` is set. |
+| `fields[].parts` | Splits each cell into named parts, so `1024x800` with `names: ["width", "height"]` and `separator: "x"` is `{ "width": 1024, "height": 800 }` (`-k "col\|int{width height}(x)"`). The separator is a comma unless given. The cell is split into at most as many pieces as there are names, so the last name takes the rest; a name with no piece is null. Each part is read as the field's `type` or `format`, and the parts are fields of the schema (`screen.width`). Not with `join` or a list type. |
 | `fields[].required`, `filterable`, `sortable`, `searchable`, `description` | Schema and query metadata. Rows missing a required value are imported but flagged invalid. |
 | `patterns` | Placeholder patterns for columns with part of their name in common. A placeholder (`[n]` a number, `{name}` text, `*` anything) stands where the names differ, at the start, the end or in the middle, and the target refers to it: `file_[n]`→`files[]`, `sales_{region}`→`sales.{region}`, `{fuel}_price`→`price.{fuel}`, `sales_[year]`→`sales[].{year}{amount}` (the `.` may be left out: `sales[]{year}{amount}`), `{fuel}_price_note_{n}`→`price_{fuel}`. An empty cell adds nothing to a list: no value in `files[]`, and no `{ "year": 2024 }` item in a list of objects. | The upload, preview and configure responses list the patterns a sheet's own column names suggest as `pattern_suggestions`: columns that start or end the same, each with a ready `source` and `target` and the `columns` it matches.
 | `exclude`, `exclude_paths` | Drop columns, ranges (`width..depth`) or every column a pattern fits (`*_note`, `internal_*`), or drop nested output paths (`-k -col`, `-K`). |

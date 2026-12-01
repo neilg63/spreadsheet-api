@@ -1198,3 +1198,56 @@ async fn whole_numbers_are_cut_off_or_rounded_to_the_nearest() {
     assert_eq!((rows[0]["cut"].as_i64(), rows[0]["near"].as_i64(), rows[0]["also"].as_i64()), (Some(1), Some(2), Some(2)), "{rows}");
     assert_eq!((rows[1]["cut"].as_i64(), rows[1]["near"].as_i64(), rows[1]["also"].as_i64()), (Some(-1), Some(-2), Some(1)), "{rows}");
 }
+
+#[tokio::test]
+async fn columns_are_joined_as_text_or_as_a_datetime_and_split_into_named_parts() {
+    let app = app().await;
+    let csv = "id,first,middle,last,area,number,day,start,screen\n\
+        1,Ada,King,Lovelace,020,7946,19/07/2026,5:45 PM,1024x800\n\
+        2,Alan,,Turing,0161,496,20/07/2026,9.05,640x480\n\
+        3,Grace,,Hopper,,,21/07/2026,,\n";
+    let (id, _) = upload_csv(&app, csv).await;
+    let mapping = json!({
+        "source": { "datetime": "simple" },
+        "fields": [
+            { "source": "first", "path": "name", "join": { "with": ["middle", "last"] } },
+            { "source": "area", "path": "phone", "join": { "with": ["Number"], "separator": "-", "keep_sources": true } },
+            { "source": "day", "path": "starts_at", "join": { "with": ["start"], "mode": "datetime" } },
+            { "source": "screen", "type": "integer", "parts": { "names": ["width", "height"], "separator": "x" } }
+        ]
+    });
+    let (status, body) = patch(&app, &format!("/datasets/{id}/configure"), mapping.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = &body["preview"]["rows"];
+    assert_eq!(rows[0], json!({
+        "id": 1, "name": "Ada King Lovelace", "phone": "020-7946", "number": "7946",
+        "starts_at": "2026-07-19T17:45:00", "screen": { "width": 1024, "height": 800 }
+    }), "{rows}");
+    // an empty cell takes no part in joined text; a dot stands for the colon in a time
+    assert_eq!((rows[1]["name"].as_str(), rows[1]["starts_at"].as_str()), (Some("Alan Turing"), Some("2026-07-20T09:05:00")), "{rows}");
+    // a date with no time is midnight
+    assert_eq!(rows[2]["starts_at"], "2026-07-21T00:00:00", "{rows}");
+    assert!(rows[0].get("middle").is_none() && rows[0].get("start").is_none(), "joined columns are not fields of their own: {rows}");
+
+    // the parts are fields of the stored schema, and the rows are imported as previewed
+    let (status, imported) = patch(&app, &format!("/datasets/{id}/import"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    let stored = get(&app, &format!("/datasets/{id}")).await;
+    assert_eq!(stored["rows"][0]["screen"]["height"], 800, "{stored}");
+    assert_eq!(stored["rows"][0]["starts_at"], "2026-07-19T17:45:00", "{stored}");
+
+    // what does not fit is reported where it is in the document
+    let (other, _) = upload_csv(&app, csv).await;
+    let bad = json!({ "fields": [
+        { "source": "first", "join": { "with": ["nobody"] } },
+        { "source": "day", "join": { "with": ["start", "last"], "mode": "datetime" } },
+        { "source": "screen", "parts": { "names": ["width", "wide high", "width"] } },
+        { "source": "area", "join": { "with": ["area"] } }
+    ] });
+    let (status, body) = patch(&app, &format!("/datasets/{other}/configure"), bad).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let text = body.to_string();
+    for path in ["fields[0].join.with[0]", "fields[1].join.with", "fields[2].parts.names[1]", "fields[2].parts.names[2]", "fields[3].join.with[0]"] {
+        assert!(text.contains(path), "{path} should be reported: {body}");
+    }
+}

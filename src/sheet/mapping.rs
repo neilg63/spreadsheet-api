@@ -12,8 +12,8 @@ use std::{collections::HashSet, path::Path, str::FromStr, sync::Arc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use spreadsheet_to_json::{
-    Column, ColumnMatch, DateTimeMode, EmptyOutput, FieldNameMode, FilterCondition, FilterMatch, Format, KeySegment,
-    MatchMode, OptionSet, heck::ToSnakeCase,
+    Column, ColumnMatch, Combine, CombineMode, DateTimeMode, EmptyOutput, FieldNameMode, FilterCondition, FilterMatch,
+    Format, KeySegment, MatchMode, OptionSet, heck::ToSnakeCase,
 };
 
 use super::{filter_pattern, key_pattern};
@@ -233,6 +233,55 @@ pub struct FieldMapping {
     /// this for nulls in every column.
     #[serde(skip_serializing_if = "is_false")]
     pub omit_empty: bool,
+    /// Other columns whose cells are joined to this one's, as one value under this
+    /// field's path: text with a separator, or a date and a time as one datetime.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join: Option<FieldJoin>,
+    /// Splits the cell into named parts, so `1024x800` becomes
+    /// `{"width": 1024, "height": 800}`. Each part is read as the field's `type`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parts: Option<FieldParts>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinMode {
+    /// The cells as text, in order, with `separator` between them.
+    #[default]
+    Text,
+    /// A date in one column and a time of day in the other, as one datetime.
+    Datetime,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FieldJoin {
+    /// The other columns, in the order their cells follow this one's. Each is named as
+    /// `source` is: natural key, header text, A1 letter or column number.
+    pub with: Vec<String>,
+    pub mode: JoinMode,
+    /// What goes between the cells of a text join; a space unless given, and `""`
+    /// joins them directly.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
+    /// Give an empty cell its place in a text join, so `020`, `7946` and an empty cell
+    /// on `-` are `020-7946-`. Empty cells are otherwise left out.
+    #[serde(skip_serializing_if = "is_false")]
+    pub keep_empty: bool,
+    /// Leave the other columns in the row as fields of their own as well.
+    #[serde(skip_serializing_if = "is_false")]
+    pub keep_sources: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FieldParts {
+    /// The names of the parts, in order. The cell is split into at most this many
+    /// pieces, so the last name takes whatever is left.
+    pub names: Vec<String>,
+    /// What parts the cell; a comma unless given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub separator: Option<String>,
 }
 
 /// Placeholder patterns: `file_[n]` -> `files[]`, `sales_{region}` -> `sales.{region}`,
@@ -422,7 +471,8 @@ impl FieldMapping {
         if self.exclude {
             return None;
         }
-        if self.key.is_some() {
+        // named parts are fields of their own beneath the path, found from the rows
+        if self.key.is_some() || self.parts.is_some() {
             return None;
         }
         match &self.path {
@@ -603,6 +653,34 @@ impl MappingDoc {
                 && !(default.is_string() || default.is_number() || default.is_boolean()) {
                     errors.push(mapping_error(at("default"), "must be a string, number or boolean"));
                 }
+            if let Some(join) = &field.join {
+                if join.with.iter().all(|column| column.trim().is_empty()) {
+                    errors.push(mapping_error(at("join.with"), "choose at least one column to join"));
+                } else if join.mode == JoinMode::Datetime && join.with.len() != 1 {
+                    errors.push(mapping_error(at("join.with"), "a date and a time are two columns: choose one other column"));
+                }
+                if field.parts.is_some() {
+                    errors.push(mapping_error(at("parts"), "a field can join columns or be split into parts, not both"));
+                }
+            }
+            if let Some(parts) = &field.parts {
+                if parts.names.is_empty() {
+                    errors.push(mapping_error(at("parts.names"), "name at least one part"));
+                }
+                for (n, name) in parts.names.iter().enumerate() {
+                    if !is_identifier(name.trim()) {
+                        errors.push(mapping_error(at(&format!("parts.names[{n}]")), "must use letters, digits and underscores"));
+                    } else if parts.names[..n].iter().any(|earlier| earlier.trim() == name.trim()) {
+                        errors.push(mapping_error(at(&format!("parts.names[{n}]")), format!("'{}' is used twice", name.trim())));
+                    }
+                }
+                if parts.separator.as_deref() == Some("") {
+                    errors.push(mapping_error(at("parts.separator"), "enter what parts the cell, e.g. x or a space"));
+                }
+                if field.field_type == Some(FieldType::Array) || field.format.as_deref().is_some_and(|f| f.contains(['[', '{'])) {
+                    errors.push(mapping_error(at("parts"), "each part is a single value: choose a plain type"));
+                }
+            }
         }
         for (i, pattern) in self.patterns.iter().enumerate() {
             if pattern.source.trim().is_empty() {
@@ -639,6 +717,8 @@ impl MappingDoc {
         let mut errors = self.validate().err().unwrap_or_default();
         let mut resolved = ResolvedMapping::default();
         let mut claimed: HashSet<String> = HashSet::new();
+        // columns joined onto another field, and whether that join is of text
+        let mut joined: Vec<(String, bool)> = Vec::new();
 
         for (i, field) in self.fields.iter().enumerate() {
             if field.source.trim().is_empty() {
@@ -659,11 +739,48 @@ impl MappingDoc {
                 resolved.columns.push(key_pattern::build_suppression_column(&natural_key));
                 continue;
             }
-            let format = match (&field.format, field.field_type) {
+            let mut format = match (&field.format, field.field_type) {
                 (Some(fmt), _) => parse_format(fmt).unwrap_or(Format::Auto),
                 (None, Some(field_type)) => field_type.to_format(field.precision),
                 (None, None) => Format::Auto,
             };
+            let text_join = field.join.as_ref().is_some_and(|join| join.mode == JoinMode::Text);
+            // joined text is the cells as they are written, not as numbers or dates
+            if text_join && matches!(format, Format::Auto) {
+                format = Format::Text;
+            }
+            if let Some(parts) = &field.parts {
+                let names: Vec<Arc<str>> = parts.names.iter().map(|name| Arc::from(name.trim())).collect();
+                format = Format::Parts(Arc::new(format), Arc::from(names), Arc::from(parts.separator.as_deref().unwrap_or(",")));
+            }
+            let mut combine = None;
+            if let Some(join) = &field.join {
+                let mut partners: Vec<String> = Vec::new();
+                for (n, other) in join.with.iter().enumerate() {
+                    let at = format!("fields[{i}].join.with[{n}]");
+                    if other.trim().is_empty() {
+                        continue;
+                    }
+                    match resolve_source(other, natural_keys) {
+                        None => errors.push(mapping_error(at, format!("'{other}' matches no column in this sheet"))),
+                        Some(key) if key == natural_key => errors.push(mapping_error(at, "a column cannot be joined to itself")),
+                        Some(key) if partners.contains(&key) => errors.push(mapping_error(at, format!("column '{key}' is joined twice"))),
+                        Some(key) => partners.push(key),
+                    }
+                }
+                if !partners.is_empty() {
+                    let names: Vec<&str> = partners.iter().map(String::as_str).collect();
+                    let mode = match join.mode {
+                        JoinMode::Datetime => CombineMode::DateTime,
+                        JoinMode::Text => CombineMode::Text {
+                            separator: Arc::from(join.separator.as_deref().unwrap_or(" ")),
+                            skip_empty: !join.keep_empty,
+                        },
+                    };
+                    combine = Some(Combine::new(&names, mode).keep_sources(join.keep_sources));
+                    joined.extend(partners.into_iter().map(|key| (key, text_join)));
+                }
+            }
             let mut column = Column::from_source_key_with_format(
                 &natural_key,
                 None,
@@ -682,10 +799,20 @@ impl MappingDoc {
             if field.omit_empty {
                 column.empty_output = EmptyOutput::Skip;
             }
+            column.combine = combine;
             if let Some(path) = field.output_path(&natural_key) {
                 resolved.field_paths.push((i, path));
             }
             resolved.columns.push(column);
+        }
+
+        // A column joined onto another is that field's from here on: nothing below places
+        // or drops it. Unless it has a field of its own, a column of a text join is read
+        // as text, so that 020 and 7946 are joined as they are written.
+        for (key, text_join) in joined {
+            if claimed.insert(key.clone()) && text_join {
+                resolved.columns.push(Column::from_source_key_with_format(&key, None, Format::Text, None, DateTimeMode::Full, false));
+            }
         }
 
         for (i, pattern) in self.patterns.iter().enumerate() {
